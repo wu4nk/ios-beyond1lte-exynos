@@ -1,6 +1,6 @@
 # iOS research port for Galaxy S10 Exynos
 
-Samsung **SM-G965F / star2lte / Exynos 9810 / Mali-G72**, using the Scion fork of HakiOS and an iOS 16.5 userspace supplied by the user.
+Samsung **SM-G973F / beyond1lte / Exynos 9820 / Mali-G76**, using the Scion fork of HakiOS and an iOS 16.5 userspace supplied by the user.
 
 ## Highlights of this S10 build
 
@@ -25,7 +25,7 @@ The release identity is defined in [`profiles/installed-gles.json`](profiles/ins
 
 | Item | Verified state |
 | --- | --- |
-| Target | SM-G965F, `star2lte`; Snapdragon variants excluded |
+| Target | SM-G973F, `beyond1lte`; Snapdragon variants excluded |
 | Default compositor | OpenGL ES through Mesa/Panfrost, with local mapping/advisory changes |
 | UI | iOS 16.5 SpringBoard and Settings have run on hardware |
 | Display | 1188 × 2442 render canvas, scaled by the Exynos display path; panel refresh is distinct from application FPS |
