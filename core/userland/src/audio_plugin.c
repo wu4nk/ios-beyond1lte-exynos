@@ -61,12 +61,16 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugInCOM.h>
 #include <CoreAudioTypes/CoreAudioTypes.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <math.h>
 #include <sys/ioctl.h>
 #include <mach/mach_time.h>
+#include <os/log.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -266,7 +270,7 @@ static struct device devices[] = {
 	 * the same sink as the speaker's (the S10's top amplifier is one of the two the kernel drives).
 	 */
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .output = OBJECT_CODEC_OUTPUT, .input = OBJECT_CODEC_INPUT,
-	  .output_channels = 4, .input_channels = 1 },
+	  .output_channels = 4, .input_channels = 1 },     /* (2 while the jack has something in it: codec_shape()) */
 	/*
 	 * "Baseband Voice" (S10, b1v144): the phone call's audio device, VirtualAudio's Device_Baseband_Voice (its streams
 	 * "Baseband Downlink" and "Baseband Uplink"). Without it a call's session (category PhoneCall) is "Not routable"
@@ -330,6 +334,84 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+	/*
+	 * b1v191: and to os_log, kept on /private/var: mediaserverd's standard error goes to the console, which the
+	 * kernel's log (klogd) never has -- not one of these lines came back from a run where mediaserverd crashed
+	 */
+	os_log(OS_LOG_DEFAULT, "%{public}s", line);
+}
+
+/*
+ * b1v191: mediaserverd died the moment the codec device's I/O started (the wired headphones' route): nine times in a
+ * run, every app's player gone with it, and no crash report (no ReportCrash here). Where it died, to os_log: the
+ * signal, the fault address, pc/lr, and the frame pointers' chain, each as image+offset (symbol).
+ */
+static void
+crash_frame(const char *what, unsigned k, uintptr_t pc)
+{
+	Dl_info info;
+
+	if (pc != 0 && dladdr((void *)pc, &info) && info.dli_fname != NULL) {
+		const char *image = strrchr(info.dli_fname, '/');
+
+		os_log_error(OS_LOG_DEFAULT, "hakios: audio: crash: %{public}s %u: %{public}s+%#lx (%{public}s+%#lx)", what, k,
+		    image != NULL ? image + 1 : info.dli_fname, (unsigned long)(pc - (uintptr_t)info.dli_fbase),
+		    info.dli_sname != NULL ? info.dli_sname : "?",
+		    info.dli_saddr != NULL ? (unsigned long)(pc - (uintptr_t)info.dli_saddr) : 0ul);
+	} else {
+		os_log_error(OS_LOG_DEFAULT, "hakios: audio: crash: %{public}s %u: %#lx", what, k, (unsigned long)pc);
+	}
+}
+
+static void
+on_crash(int sig, siginfo_t *si, void *context)
+{
+	ucontext_t *uc = context;
+	uintptr_t pc = 0, lr = 0, fp = 0;
+
+	if (uc != NULL && uc->uc_mcontext != NULL) {
+		pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+		lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+		fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+	}
+	os_log_error(OS_LOG_DEFAULT, "hakios: audio: crash: signal %d (code %d) at address %p, in thread %p", sig,
+	    si != NULL ? si->si_code : 0, si != NULL ? si->si_addr : NULL, (void *)pthread_self());
+	crash_frame("pc", 0, pc);
+	crash_frame("lr", 0, lr);
+	for (unsigned k = 1; k <= 24 && fp != 0 && (fp & 7) == 0; k++) {
+		uintptr_t *frame = (uintptr_t *)fp;
+		uintptr_t next = frame[0], ret = frame[1] & 0x0000000fffffffffull;  /* (pointer authentication bits off) */
+
+		crash_frame("frame", k, ret);
+		if (next <= fp) {
+			break;
+		}
+		fp = next;
+	}
+	/* (and the way here, should the frame chain be broken: backtrace() from the handler) */
+	void *bt[32];
+	int n = backtrace(bt, 32);
+
+	for (int k = 0; k < n; k++) {
+		crash_frame("bt", (unsigned)k, (uintptr_t)bt[k]);
+	}
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static void
+crash_watch(void)
+{
+	static const int signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE };
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = on_crash;
+	sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+	sigemptyset(&sa.sa_mask);
+	for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+		sigaction(signals[i], &sa, NULL);
+	}
 }
 
 /* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */
@@ -387,6 +469,25 @@ format_of(AudioObjectID stream)
 		       .mBytesPerPacket = 2 * channels, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * channels,
 		       .mChannelsPerFrame = channels, .mBitsPerChannel = 16,
 	};
+}
+
+/*
+ * b1v192: the codec output's channels, 2 while the jack has something in it, else 4. VirtualAudio's wired headphones
+ * route (DSPChainConfig "headset_general": 'voli' then 'splm', AUSPLMeter, its software volume) is set up on all of
+ * the codec output's channels, and AUSPLMeter takes no more than two: "Processor initialization of type 'splm' failed
+ * with error: -10868" (kAudioUnitErr_FormatNotSupported, at 32/48000/4), and the moment the route's I/O started,
+ * mediaserverd died in libAudioDSP (pc GetAudioDSPManager+0xCC1D4, address 0: the meter never set up) -- 14 times in
+ * run b1v191-crash, every player with it: YouTube's error, SoundCloud stopped, recordings not played, calls ended
+ * with the headphones in. With the headphones the receiver (channel 3) is no route of iOS's anyway. The HAL changes
+ * the format between I/O (RequestDeviceConfigurationChange, then PerformDeviceConfigurationChange here).
+ */
+#define CODEC_CHANGE_CHANNELS   'chan'
+static volatile unsigned codec_reshaped;        /* how many changes the HAL has made */
+
+static UInt32
+codec_shape(void)
+{
+	return route_known && route.jack != 0 ? 2 : 4;
 }
 
 static HRESULT
@@ -450,6 +551,20 @@ route_watch(__unused void *unused)
 				};
 
 				const AudioObjectPropertyAddress value = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+				struct device *c = device_of(OBJECT_CODEC);
+
+				/* b1v192: the codec's channels first (2 with headphones), then the jack: VirtualAudio makes the
+				 * headphones' route as soon as it hears of the jack */
+				if (c != NULL && c->output_channels != codec_shape()) {
+					unsigned before = codec_reshaped;
+					OSStatus r = host->RequestDeviceConfigurationChange(host, OBJECT_CODEC, CODEC_CHANGE_CHANNELS, NULL);
+
+					for (int t = 0; r == 0 && t < 200 && codec_reshaped == before; t++) {
+						usleep(10000);
+					}
+					say("hakios: audio: the codec's output asked to be of %u channels (%d): it is of %u\n",
+					    (unsigned)codec_shape(), (int)r, (unsigned)c->output_channels);
+				}
 				OSStatus a = host->PropertiesChanged(host, OBJECT_CODEC_JACK, 1, &value);
 				OSStatus b = host->PropertiesChanged(host, OBJECT_CODEC, 2, jack);
 
@@ -468,6 +583,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	pthread_t watcher;
 
 	host = the_host;
+	crash_watch();
 	voice_init(say);
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
@@ -477,6 +593,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	if (sink >= 0 && ioctl(sink, HAKIOS_AUDIO_GET_ROUTE, &route) == 0) {
 		route_known = true;
 		say("hakios: audio: the speaker has a jack (%s)\n", route.jack ? "plugged in" : "empty");
+		device_of(OBJECT_CODEC)->output_channels = codec_shape();       /* b1v192: before the HAL has asked anything */
 	}
 	if (sink >= 0 && pthread_create(&watcher, NULL, route_watch, NULL) == 0) {
 		pthread_detach(watcher);        /* (always: ENOTTY now may be an answer later) */
@@ -508,6 +625,22 @@ static OSStatus
 configuration_change(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, __unused UInt64 action,
     __unused void *info)
 {
+	return 0;
+}
+
+/* b1v192: the HAL's go for the codec's change of channels (no I/O runs now) */
+static OSStatus
+perform_configuration_change(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt64 action,
+    __unused void *info)
+{
+	if (object == OBJECT_CODEC && action == CODEC_CHANGE_CHANNELS) {
+		struct device *c = device_of(OBJECT_CODEC);
+
+		pthread_mutex_lock(&lock);
+		c->output_channels = codec_shape();
+		pthread_mutex_unlock(&lock);
+		codec_reshaped++;
+	}
 	return 0;
 }
 
@@ -1404,6 +1537,7 @@ receiver_write(const void *buffer, UInt32 frames)
 {
 	const SInt16 *in = buffer;
 	SInt16 out[2 * 512];
+	UInt32 ch = device_of(OBJECT_CODEC)->output_channels;   /* b1v192: 2 with the headphones in, 4 without */
 
 	if ((receiver_muted && hp_muted) || sink < 0) {
 		return;
@@ -1414,15 +1548,15 @@ receiver_write(const void *buffer, UInt32 frames)
 
 		for (UInt32 i = 0; i < n; i++) {
 			/* b1v164: channels 1-2 the wired headphones' L/R, 3 the receiver: what is not muted, summed */
-			int r = receiver_muted ? 0 : in[4 * i + 2];
-			int l = r + (hp_muted ? 0 : (int)lrintf(in[4 * i] * hp_gain));
-			int rr = r + (hp_muted ? 0 : (int)lrintf(in[4 * i + 1] * hp_gain));
+			int r = receiver_muted || ch < 3 ? 0 : in[ch * i + 2];
+			int l = r + (hp_muted ? 0 : (int)lrintf(in[ch * i] * hp_gain));
+			int rr = r + (hp_muted ? 0 : (int)lrintf(in[ch * i + 1] * hp_gain));
 
 			out[2 * i] = (SInt16)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
 			out[2 * i + 1] = (SInt16)(rr > 32767 ? 32767 : rr < -32768 ? -32768 : rr);
 		}
 		(void)write(sink, out, (size_t)n * HAKIOS_AUDIO_FRAME);
-		in += 4 * n;
+		in += ch * n;
 		frames -= n;
 	}
 }
@@ -1453,8 +1587,10 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_CODEC_OUTPUT) {
 		/* b1v181: a VoLTE call's downlink mixed in here when the audio server does not play it (receiver channel 3,
 		 * headphones 1-2, whichever is not muted) */
-		voice_played(VOICE_CODEC, buffer, frames, 4);
-		voice_downlink(VOICE_CODEC, buffer, frames, 4, (receiver_muted ? 0u : 4u) | (hp_muted ? 0u : 3u), true);
+		UInt32 ch = d->output_channels;
+
+		voice_played(VOICE_CODEC, buffer, frames, ch);
+		voice_downlink(VOICE_CODEC, buffer, frames, ch, (receiver_muted || ch < 3 ? 0u : 4u) | (hp_muted ? 0u : 3u), true);
 		receiver_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_BASEBAND_OUTPUT) {
 		/* the call's uplink: to the modem (b1v181: a VoLTE call's, encoded) */
@@ -1492,7 +1628,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 
 static AudioServerPlugInDriverInterface interface = {
 	NULL, query_interface, add_ref, release, initialize, create_device, destroy_device, device_client, device_client,
-	configuration_change, configuration_change, has_property, is_property_settable, get_property_data_size,
+	perform_configuration_change, configuration_change, has_property, is_property_settable, get_property_data_size,
 	get_property_data, set_property_data, start_io, stop_io, get_zero_time_stamp, will_do_io_operation,
 	begin_end_io_operation, do_io_operation, begin_end_io_operation,
 };

@@ -2513,12 +2513,13 @@ mic_pull(void)
  * b1v163, one run's A/B: from b1v153 (the jack first watched) the phone sat at -105..-115 dBm on both SIMs and calls
  * no longer fell back to 3G (cause 0x18), where b1v151-152 had -75..-80 dBm. The detection (the clamp in mode 8, JD1/JD2)
  * off from 90 s to 150 s of uptime, as before b1v153, then on again: the modem's dBm lines say if it is the cause.
- * Not while playing on the headphones. Boot-arg s10_hp_ab=0: never.
+ * Not while playing on the headphones. b1v191: off unless boot-arg s10_hp_ab=1 -- the headphones plugged in between
+ * 90 and 150 s went unseen, and the question it asked was answered long ago (the dBm came back with b1v163's fixes).
  */
 static void
 jack_ab(uint64_t now)
 {
-	static uint32_t phase, want = 1;
+	static uint32_t phase, want = 0;
 	static bool args;
 
 	if (!args) {
