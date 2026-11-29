@@ -1,0 +1,94 @@
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -126,6 +126,7 @@
+ 	struct brcmf_commonring **flowrings;
+ 	u32 rx_dataoffset;
+ 	u32 max_rxbufpost;
++	u32 rx_data_buf_len;	/* (HakiOS) 0, or the length each receive buffer is posted with */
+ 	u16 max_flowrings;
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
+--- a/brcmfmac/msgbuf.c
++++ b/brcmfmac/msgbuf.c
+@@ -239,6 +239,7 @@
+ 
+ 	u16 rx_dataoffset;
+ 	u32 max_rxbufpost;
++	u32 rx_data_buf_len;	/* (HakiOS) bus.h */
+ 	u16 rx_metadata_offset;
+ 	u32 rxbufpost;
+ 
+@@ -1040,7 +1041,9 @@
+ 		rx_bufpost->msg.request_id = cpu_to_le32(pktid);
+ 
+ 		address = (u64)physaddr;
+-		rx_bufpost->data_buf_len = cpu_to_le16((u16)pktlen);
++		/* (HakiOS) said shorter than the buffer is where the firmware wants that (rx_data_buf_len) */
++		rx_bufpost->data_buf_len = cpu_to_le16((u16)(msgbuf->rx_data_buf_len != 0 &&
++		    pktlen > msgbuf->rx_data_buf_len ? msgbuf->rx_data_buf_len : pktlen));
+ 		rx_bufpost->data_buf_addr.high_addr =
+ 			cpu_to_le32(address >> 32);
+ 		rx_bufpost->data_buf_addr.low_addr =
+@@ -1690,6 +1693,7 @@
+ 
+ 	msgbuf->rx_dataoffset = if_msgbuf->rx_dataoffset;
+ 	msgbuf->max_rxbufpost = if_msgbuf->max_rxbufpost;
++	msgbuf->rx_data_buf_len = if_msgbuf->rx_data_buf_len;
+ 
+ 	msgbuf->max_ioctlrespbuf = BRCMF_MSGBUF_MAX_IOCTLRESPBUF_POST;
+ 	msgbuf->max_eventbuf = BRCMF_MSGBUF_MAX_EVENTBUF_POST;
+--- a/brcmfmac/pcie.c
++++ b/brcmfmac/pcie.c
+@@ -1158,13 +1158,23 @@
+ 	u32 size;
+ 	u32 addr;
+ 	const u32 *ring_itemsize_array;
++	u32 items;
+ 
+ 	if (devinfo->shared.version < BRCMF_PCIE_SHARED_VERSION_7)
+ 		ring_itemsize_array = brcmf_ring_itemsize_pre_v7;
+ 	else
+ 		ring_itemsize_array = brcmf_ring_itemsize;
+ 
+-	size = brcmf_ring_max_item[ring_id] * ring_itemsize_array[ring_id];
++	/*
++	 * (HakiOS) the BCM4375 (firmware 18.41.117 of the Galaxy S10 family): its receive rings as bcmdhd sizes them,
++	 * 512 items (bcmmsgbuf.h H2DRING_RXPOST_MAX_ITEM, D2HRING_RXCMPLT_MAX_ITEM), not brcmfmac's 1024: with 1024 the
++	 * firmware took every buffer posted and completed no frame (exynos-woa notes/m12-wifi-m7.md, the same firmware).
++	 */
++	items = brcmf_ring_max_item[ring_id];
++	if (devinfo->ci->chip == BRCM_CC_4375_CHIP_ID &&
++	    (ring_id == BRCMF_H2D_MSGRING_RXPOST_SUBMIT || ring_id == BRCMF_D2H_MSGRING_RX_COMPLETE))
++		items = 512;
++	size = items * ring_itemsize_array[ring_id];
+ 	dma_buf = brcmf_pcie_init_dmabuffer_for_device(devinfo, size,
+ 			tcm_ring_phys_addr + BRCMF_RING_MEM_BASE_ADDR_OFFSET,
+ 			&dma_handle);
+@@ -1172,7 +1182,7 @@
+ 		return NULL;
+ 
+ 	addr = tcm_ring_phys_addr + BRCMF_RING_MAX_ITEM_OFFSET;
+-	brcmf_pcie_write_tcm16(devinfo, addr, brcmf_ring_max_item[ring_id]);
++	brcmf_pcie_write_tcm16(devinfo, addr, items);
+ 	addr = tcm_ring_phys_addr + BRCMF_RING_LEN_ITEMS_OFFSET;
+ 	brcmf_pcie_write_tcm16(devinfo, addr, ring_itemsize_array[ring_id]);
+ 
+@@ -1182,7 +1192,7 @@
+ 				  dma_handle);
+ 		return NULL;
+ 	}
+-	brcmf_commonring_config(&ring->commonring, brcmf_ring_max_item[ring_id],
++	brcmf_commonring_config(&ring->commonring, items,
+ 				ring_itemsize_array[ring_id], dma_buf);
+ 	ring->dma_handle = dma_handle;
+ 	ring->devinfo = devinfo;
+@@ -2390,6 +2400,9 @@
+ 
+ 	bus->msgbuf->rx_dataoffset = devinfo->shared.rx_dataoffset;
+ 	bus->msgbuf->max_rxbufpost = devinfo->shared.max_rxbufpost;
++	/* (HakiOS) the BCM4375's firmware wants its receive buffers said to be its "rxbufpost_sz", 1670 bytes, as bcmdhd
++	 * posts them (dhd_msgbuf.c dhd_sync_with_dongle; exynos-woa measured it on this firmware): not brcmfmac's 2048 */
++	bus->msgbuf->rx_data_buf_len = devinfo->ci->chip == BRCM_CC_4375_CHIP_ID ? 1670 : 0;
+ 	bus->msgbuf->max_flowrings = devinfo->shared.max_flowrings;
+ 
+ 	init_waitqueue_head(&devinfo->mbdata_resp_wait);

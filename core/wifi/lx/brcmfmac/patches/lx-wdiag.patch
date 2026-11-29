@@ -1,0 +1,48 @@
+--- a/brcmfmac/pcie.c
++++ b/brcmfmac/pcie.c
+@@ -1894,6 +1894,37 @@
+ }
+ 
+ 
++/*
++ * (HakiOS) the common rings' indices as the chip's memory has them (and the host's copies), one line: whether the chip
++ * took the receive buffers posted to it (ring 1, H2D rxpost: its r) and completed any (ring 4, D2H rx complete: its w).
++ * Said by lx_cfg.c when a join's handshake hears nothing (the BCM4375 of the Galaxy S10: associated, 0 frames).
++ */
++static struct brcmf_pciedev_info *lx_brcmf_devinfo;
++
++void lx_brcmf_rings(char *line, size_t room)
++{
++	static const char *const names[] = { "ctrl-submit", "rxpost", "ctrl-cpl", "tx-cpl", "rx-cpl" };
++	struct brcmf_pciedev_info *devinfo = lx_brcmf_devinfo;
++	size_t n = 0;
++	u32 i;
++
++	line[0] = 0;
++	if (devinfo == NULL || devinfo->read_ptr == NULL)
++		return;
++	for (i = 0; i < BRCMF_NROF_COMMON_MSGRINGS && n + 80 < room; i++) {
++		struct brcmf_pcie_ringbuf *ring = devinfo->shared.commonrings[i];
++
++		if (ring == NULL)
++			continue;
++		n += snprintf(line + n, room - n, "%s%s w %u r %u (host w %u r %u, %u of %u B)", i ? "; " : "", names[i],
++		    devinfo->read_ptr(devinfo, ring->w_idx_addr), devinfo->read_ptr(devinfo, ring->r_idx_addr),
++		    ring->commonring.w_ptr, ring->commonring.r_ptr, ring->commonring.depth, ring->commonring.item_len);
++	}
++	if (n + 60 < room)
++		snprintf(line + n, room - n, "; max_rxbufpost %u, rx_dataoffset %u, shared v%u", devinfo->shared.max_rxbufpost,
++		    devinfo->shared.rx_dataoffset, devinfo->shared.version);
++}
++
+ /* (HakiOS) the chip's backplane a word at a time through BAR0's window, for lx_brcmf_identify() */
+ u32 lx_brcmf_bp_read32(void *ctx, u32 addr)
+ {
+@@ -2697,6 +2728,7 @@
+ #endif
+ 
+ 	lx_brcmf_identify(devinfo, devinfo->ci->chip, devinfo->ci->chiprev);	/* (HakiOS) */
++	lx_brcmf_devinfo = devinfo;	/* (HakiOS) for lx_brcmf_rings() */
+ 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
+ 	if (!fwreq) {
+ 		ret = -ENOMEM;

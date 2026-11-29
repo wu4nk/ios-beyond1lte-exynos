@@ -1,0 +1,41 @@
+--- a/brcmfmac/pcie.c
++++ b/brcmfmac/pcie.c
+@@ -1680,6 +1680,21 @@
+ 		devinfo->dma_idx_sz = 0;
+ 	}
+ 
++	/*
++	 * (HakiOS) the BCM4375 (firmware 18.41.117): host_cap (shared + 0x54) as bcmdhd's dhd_set_host_cap() writes it and
++	 * exynos-woa's working Windows driver does (0x00801407): the host's msgbuf API version 7, HOSTRDY when the firmware
++	 * offers it, deep sleep off (DS_NO_OOB_DW), no trap on an unsupported request (UR_FW_NO_TRAP). brcmfmac writes
++	 * none (0): on this chip the firmware then associated and completed no received frame.
++	 */
++	if (devinfo->ci->chip == BRCM_CC_4375_CHIP_ID) {
++		u32 cap = 7 | 0x00001000 | 0x00800000 |
++		    ((shared->flags & BRCMF_PCIE_SHARED_HOSTRDY_DB1) ? 0x00000400 : 0);
++
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x54, cap);
++		pr_err("lx: BCM4375: host_cap %#x written (read back %#x; shared flags %#x)\n", cap,
++		       brcmf_pcie_read_tcm32(devinfo, sharedram_addr + 0x54), shared->flags);
++	}
++
+ 	addr = sharedram_addr + BRCMF_SHARED_MAX_RXBUFPOST_OFFSET;
+ 	shared->max_rxbufpost = brcmf_pcie_read_tcm16(devinfo, addr);
+ 	if (shared->max_rxbufpost == 0)
+@@ -1931,8 +1946,15 @@
+ 		    ring->commonring.w_ptr, ring->commonring.r_ptr, ring->commonring.depth, ring->commonring.item_len);
+ 	}
+ 	if (n + 60 < room)
+-		snprintf(line + n, room - n, "; max_rxbufpost %u, rx_dataoffset %u, shared v%u", devinfo->shared.max_rxbufpost,
++		n += snprintf(line + n, room - n, "; max_rxbufpost %u, rx_dataoffset %u, shared v%u", devinfo->shared.max_rxbufpost,
+ 		    devinfo->shared.rx_dataoffset, devinfo->shared.version);
++	if (n + 80 < room)
++		snprintf(line + n, room - n, "; host_cap %#x, d2h mb %#x, mailboxint %#x",
++		    brcmf_pcie_read_tcm32(devinfo, devinfo->shared.tcm_base_address + 0x54),
++		    devinfo->shared.dtoh_mb_data_addr ? brcmf_pcie_read_tcm32(devinfo, devinfo->shared.dtoh_mb_data_addr) : 0,
++		    brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint));
++	/* and what the firmware's console says since the last time (once: its whole buffer), as brcmfmac's errors */
++	brcmf_pcie_bus_console_read(devinfo, true);
+ }
+ 
+ /* (HakiOS) the chip's backplane a word at a time through BAR0's window, for lx_brcmf_identify() */

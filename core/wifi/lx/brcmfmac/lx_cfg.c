@@ -41,11 +41,17 @@
 #include <linux/workqueue.h>
 #include <net/cfg80211.h>
 
+#include "core.h"
+#include "fwil.h"
+
 #include <lx_os.h>
 #include "lx.h"
 #include "lx_brcmf.h"
 #include "lx_rsn.h"
 #include "lx_wpa.h"
+
+/* (HakiOS) the common rings' indices, one line (lx-wdiag.patch, pcie.c) */
+void lx_brcmf_rings(char *line, size_t room);
 
 #ifndef WLAN_AKM_SUITE_PSK			/* (LinuxKPI has it in net/mac80211.h, which brcmfmac does not include) */
 #define WLAN_AKM_SUITE_PSK	0x000fac02
@@ -98,6 +104,323 @@ static struct {
 } c;
 
 static struct hakios_sta_ops boundary;
+
+/*
+ * ---- nexmon's monitor mode (AirDrop step 0, docs/airdrop-research.md) --------------------------------------------
+ *
+ * With wifi_fw=nexmon.bin (the phone's 18.41.117 with nexmon's patch) and boot-arg wifi_mon=CHANNEL: 20 s after the
+ * station is offered, the firmware is put on that channel (2.4 GHz, 20 MHz) in monitor mode (WLC_SET_MONITOR 2:
+ * every frame heard, a radiotap header in front) for MON_SECONDS, the kernel's scans refused meanwhile, then back.
+ * The frames come up the data path (lx_netif_rx()) or flagged as 802.11 (lx_monitor_rx(), lx-xmonitor.patch). Counted:
+ * frames by kind, and AWDL's -- Apple's action frames (category 127, OUI 00:17:f2, type 8: PSF 0, MIF 3, others) and
+ * its data frames (LLC/SNAP 00:17:f2 0800) -- with the senders told apart by their address kept to its first three
+ * bytes (nobody's address in the log). A line every 10 s, and the first AWDL frames' first bytes, addresses blanked.
+ */
+#define NEX_INJECT_FRAME	408
+
+void lx_os_awdl_input(const unsigned char *frame, unsigned long length);	/* hakios.lx.c */
+
+static const uint8_t awdl_bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+static struct {
+	volatile bool on;
+	unsigned channel;
+	uint8_t inject[4 + 2400];
+	unsigned long long sent, unsent, heard;
+	int last_error;
+} awdl;
+
+/* (on the interrupt's thread) a frame heard while AWDL runs: AWDL's, up */
+static void
+awdl_frame(const uint8_t *p, unsigned length)
+{
+	unsigned rt;
+
+	if (length < 8 || p[0] != 0 || (rt = (unsigned)p[2] | (unsigned)p[3] << 8) < 8 || rt + 24 > length) {
+		return;
+	}
+	if (memcmp(p + rt + 16, awdl_bssid, 6) != 0) {
+		return;
+	}
+	awdl.heard++;
+	lx_os_awdl_input(p, length);
+}
+
+#define MON_SECONDS	150
+
+static void station_leave(void);
+static void mon_nap(unsigned long long ns);
+static int station_up(void);
+#define MON_SENDERS	16
+
+static struct {
+	unsigned channel;
+	volatile bool on;
+	unsigned long long frames, bytes, beacons, probes, actions, data, other, short_ones, flagged;
+	unsigned long long awdl_psf, awdl_mif, awdl_other_action, awdl_data;
+	unsigned senders;
+	uint8_t sender[MON_SENDERS][6];
+	unsigned said;
+	int asleep;
+} mon;
+
+static void
+mon_hex(const char *what, const uint8_t *f, unsigned length)
+{
+	static const char digits[] = "0123456789abcdef";
+	char line[3 * 48 + 1];
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < length && i < 48; i++) {
+		uint8_t b = (i >= 4 && i < 22 && (i - 4) % 6 >= 3) ? 0 : f[i];	/* (the three addresses' last bytes) */
+
+		line[n++] = digits[b >> 4];
+		line[n++] = digits[b & 15];
+		line[n++] = (i & 3) == 3 ? ' ' : '.';
+	}
+	line[n] = 0;
+	lx_tell("lx: monitor: %s, %u bytes: %s\n", what, length, line);
+}
+
+/* one frame as heard, radiotap header first; on the interrupt's thread */
+static void
+mon_frame(const uint8_t *p, unsigned length)
+{
+	unsigned rt, type, subtype;
+	const uint8_t *f;
+	bool awdl = false;
+
+	mon.frames++;
+	mon.bytes += length;
+	if (length < 8 || p[0] != 0 || (rt = (unsigned)p[2] | (unsigned)p[3] << 8) < 8 || rt + 24 > length) {
+		mon.short_ones++;
+		return;
+	}
+	f = p + rt;
+	length -= rt;
+	type = (f[0] >> 2) & 3;
+	subtype = f[0] >> 4;
+	if (type == 0 && subtype == 8) {
+		mon.beacons++;
+	} else if (type == 0 && subtype == 4) {
+		mon.probes++;
+	} else if (type == 0 && subtype == 13) {
+		mon.actions++;
+		if (length >= 24 + 6 && f[24] == 127 && f[25] == 0x00 && f[26] == 0x17 && f[27] == 0xf2 && f[28] == 8) {
+			awdl = true;
+			if (f[30] == 0) {
+				mon.awdl_psf++;
+			} else if (f[30] == 3) {
+				mon.awdl_mif++;
+			} else {
+				mon.awdl_other_action++;
+			}
+		}
+	} else if (type == 2) {
+		unsigned h = (subtype & 8) ? 26 : 24;	/* (QoS data: two more) */
+
+		mon.data++;
+		if (length >= h + 8 && f[h] == 0xaa && f[h + 1] == 0xaa && f[h + 3] == 0x00 && f[h + 4] == 0x17 && f[h + 5] == 0xf2 &&
+		    f[h + 6] == 0x08 && f[h + 7] == 0x00) {
+			awdl = true;
+			mon.awdl_data++;
+		}
+	} else {
+		mon.other++;
+	}
+	if (!awdl) {
+		return;
+	}
+	{
+		unsigned i;
+
+		for (i = 0; i < mon.senders && memcmp(mon.sender[i], f + 10, 6) != 0; i++) {
+		}
+		if (i == mon.senders && i < MON_SENDERS) {
+			memcpy(mon.sender[mon.senders++], f + 10, 6);
+		}
+	}
+	if (mon.said < 6) {
+		mon.said++;
+		mon_hex(type == 2 ? "an AWDL data frame" : f[30] == 0 ? "an AWDL PSF" : f[30] == 3 ? "an AWDL MIF" : "an AWDL action",
+		    f, length);
+	}
+}
+
+/* (HakiOS) lx-xmonitor.patch: a frame flagged 802.11 with no monitor interface; true: taken */
+bool
+lx_monitor_rx(struct sk_buff *skb)
+{
+	if (awdl.on) {
+		awdl_frame(skb->data, skb->len);
+		dev_kfree_skb(skb);
+		return (true);
+	}
+	if (!mon.on) {
+		return (false);
+	}
+	mon.flagged++;
+	mon_frame(skb->data, skb->len);
+	dev_kfree_skb(skb);
+	return (true);
+}
+
+/*
+ * ---- AWDL for the daemon (/dev/hakios-awdl, hakios.lx.c) ------------------------------------------------------
+ *
+ * lx_awdl_start(): the station left, the firmware given the daemon's address (so that the frames sent to it are
+ * acknowledged), put on the channel, in nexmon's monitor mode; AWDL's frames (address 3 its BSSID) go up to the
+ * daemon whole (lx_os_awdl_input()), and the daemon's frames are sent through nexmon's NEX_INJECT_FRAME (408): a
+ * header of 4 bytes (the length with it, a pad, type 1: a radiotap header in front) and the frame. Scans and joins are
+ * refused until lx_awdl_stop() puts the station back.
+ */
+int lx_awdl_start(unsigned channel, const unsigned char *address);
+int
+lx_awdl_start(unsigned channel, const unsigned char *address)
+{
+	struct brcmf_if *ifp;
+	s32 e1, e2, e3;
+
+	if (!c.offered || c.ndev == NULL) {
+		return (ENXIO);
+	}
+	if (channel < 1 || channel > 13) {
+		return (EINVAL);
+	}
+	if (station_up() != 0) {
+		return (EIO);
+	}
+	for (int n = 0; (c.joining || c.scan_over == 0) && n < 200; n++) {
+		mon_nap(100000000ull);		/* (a scan or a join under way: 20 s at most; scan_over is 0 before the first) */
+	}
+	station_leave();
+	ifp = netdev_priv(c.ndev);
+	awdl.channel = channel;
+	e1 = brcmf_fil_iovar_data_set(ifp, "cur_etheraddr", address, 6);
+	e2 = brcmf_fil_iovar_int_set(ifp, "chanspec", 0x1000u | channel);
+	if (e2 != 0) {
+		e2 = 1000 + brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_CHANNEL, channel);
+	}
+	e3 = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, 2);
+	awdl.sent = awdl.unsent = awdl.heard = 0;
+	awdl.on = e3 == 0;
+	lx_tell("lx: awdl: on channel %u (address: %d, channel: %d, monitor: %d)%s\n", channel, e1, e2, e3,
+	    e3 != 0 ? " -- NOT nexmon's firmware? (wifi_fw=nexmon.bin)" : "");
+	return (e3 == 0 ? 0 : EIO);
+}
+
+void lx_awdl_stop(void);
+void
+lx_awdl_stop(void)
+{
+	struct brcmf_if *ifp;
+
+	if (!awdl.on || c.ndev == NULL) {
+		return;
+	}
+	ifp = netdev_priv(c.ndev);
+	awdl.on = false;
+	brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, 0);
+	brcmf_fil_iovar_data_set(ifp, "cur_etheraddr", c.ndev->dev_addr, 6);
+	lx_tell("lx: awdl: off: %llu frames heard, %llu sent, %llu not (the last error %d); the station again\n", awdl.heard,
+	    awdl.sent, awdl.unsent, awdl.last_error);
+}
+
+int lx_awdl_send(const unsigned char *frame, unsigned long length);
+int
+lx_awdl_send(const unsigned char *frame, unsigned long length)
+{
+	struct brcmf_if *ifp;
+	unsigned total = (unsigned)length + 4;
+	s32 error;
+
+	if (!awdl.on || c.ndev == NULL) {
+		return (ENETDOWN);
+	}
+	if (length < 8 || total > sizeof(awdl.inject)) {
+		return (EMSGSIZE);
+	}
+	ifp = netdev_priv(c.ndev);
+	awdl.inject[0] = (uint8_t)total;
+	awdl.inject[1] = (uint8_t)(total >> 8);
+	awdl.inject[2] = 0;
+	awdl.inject[3] = 1;			/* (a radiotap header in front) */
+	memcpy(awdl.inject + 4, frame, length);
+	error = brcmf_fil_cmd_data_set(ifp, NEX_INJECT_FRAME, awdl.inject, total);
+	/* (nexmon's hook answers 1 for what it did itself, which brcmfmac may call an error: what counts is that it went) */
+	if (error != 0 && error != 1 && error != -EBADE) {
+		awdl.unsent++;
+		awdl.last_error = error;
+		return (EIO);
+	}
+	awdl.sent++;
+	return (0);
+}
+
+static void
+mon_line(const char *when)
+{
+	char who[MON_SENDERS * 9 + 1];
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < mon.senders; i++) {
+		n += (unsigned)snprintf(who + n, sizeof(who) - n, "%s%02x%02x%02x", i ? "," : "", mon.sender[i][0], mon.sender[i][1],
+		    mon.sender[i][2]);
+	}
+	who[n] = 0;
+	lx_tell("lx: monitor on channel %u, %s: %llu frames (%llu flagged 802.11, %llu short), %llu KB: beacons %llu, probes "
+	    "%llu, actions %llu, data %llu, other %llu; AWDL: PSF %llu, MIF %llu, other actions %llu, data %llu, from %u (%s)\n",
+	    mon.channel, when, mon.frames, mon.flagged, mon.short_ones, mon.bytes / 1024, mon.beacons, mon.probes, mon.actions,
+	    mon.data, mon.other, mon.awdl_psf, mon.awdl_mif, mon.awdl_other_action, mon.awdl_data, mon.senders, who);
+}
+
+static void
+mon_nap(unsigned long long ns)
+{
+	lx_os_lock();
+	lx_os_sleep(&mon.asleep, ns);
+	lx_os_unlock();
+}
+
+static void
+mon_runs(void *argument)
+{
+	struct brcmf_if *ifp;
+	s32 e1, e2, e3, back;
+	u32 was = 0, now = 0;
+
+	(void)argument;
+	mon_nap(20000000000ull);
+	if (c.ndev == NULL || !c.up) {
+		lx_tell("lx: monitor: the interface is not up: not started\n");
+		return;
+	}
+	ifp = netdev_priv(c.ndev);
+	while (c.joining || c.scan_over == 0) {		/* (a scan or a join of the kernel's under way) */
+		mon_nap(200000000ull);
+	}
+	station_leave();
+	mon.on = true;
+	brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_MONITOR, &was);
+	e1 = brcmf_fil_iovar_int_set(ifp, "chanspec", 0x1000u | mon.channel);	/* (2.4 GHz, 20 MHz) */
+	if (e1 != 0) {
+		e1 = 1000 + brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_CHANNEL, mon.channel);	/* (1000 + : the older way) */
+	}
+	e2 = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, 2);
+	e3 = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_MONITOR, &now);
+	lx_tell("lx: monitor: on channel %u (chanspec: %d), WLC_SET_MONITOR 2: %d, the firmware's monitor was %u, now %u (%d)%s\n",
+	    mon.channel, e1, e2, was, now, e3, e2 != 0 ? " -- NOT nexmon's firmware? (wifi_fw=nexmon.bin)" : "");
+	for (unsigned t = 10; t <= MON_SECONDS; t += 10) {
+		char when[16];
+
+		mon_nap(10000000000ull);
+		snprintf(when, sizeof(when), "%u s", t);
+		mon_line(when);
+	}
+	back = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, 0);
+	mon.on = false;
+	mon_line("at the end");
+	lx_tell("lx: monitor: off (%d); the kernel's scans again\n", back);
+}
 
 /* ---- the wiphy ---------------------------------------------------------------------------------------------- */
 
@@ -206,7 +529,11 @@ lx_eth_type_trans(struct sk_buff *skb, struct net_device *ndev)
 void
 lx_netif_rx(struct sk_buff *skb)
 {
-	if (skb->len >= ETH_HLEN && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
+	if (awdl.on) {
+		awdl_frame(skb->data, skb->len);	/* (nexmon: radiotap and 802.11, up the data path) */
+	} else if (mon.on) {
+		mon_frame(skb->data, skb->len);		/* (nexmon: radiotap and 802.11, up the data path) */
+	} else if (skb->len >= ETH_HLEN && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
 		bool queued = false;
 
 		lx_os_lock();
@@ -699,6 +1026,12 @@ station_join(const struct hakios_sta_join *what)
 		sme.crypto.n_akm_suites = 1;
 		/* (no crypto.psk: the handshake is ours, not the firmware's; the comment at the top says why) */
 	}
+	{
+		char rings[400];
+
+		lx_brcmf_rings(rings, sizeof(rings));
+		lx_tell("lx: the rings before the join: %s\n", rings);
+	}
 	began = lx_os_nanoseconds();
 	if ((error = c.ops->connect(c.wiphy, c.ndev, &sme)) != 0) {
 		lx_tell("lx: brcmfmac's connect refuses: %d\n", error);
@@ -716,6 +1049,12 @@ station_join(const struct hakios_sta_join *what)
 	if (c.protected && (wait_for(&c.handshake, handshake_over, 10000) != 0 || c.connected < 0 || c.keys != 1)) {
 		lx_tell("lx: THE NETWORK IS NOT JOINED: the handshake %s (%s; %llu messages)\n", c.connected < 0 ? "was cut off" :
 		    c.keys < 0 ? "agreed keys the firmware refused" : "did not finish", c.why, c.eapol_count);
+		{
+			char rings[400];
+
+			lx_brcmf_rings(rings, sizeof(rings));
+			lx_tell("lx: the rings at the handshake's end: %s\n", rings);
+		}
 		station_leave();
 		return (c.keys < 0 ? EIO : ETIMEDOUT);
 	}
@@ -748,6 +1087,9 @@ boundary_scan(const struct hakios_sta_scan *what)
 	unsigned long long began = lx_os_nanoseconds();
 	int error;
 
+	if (mon.on || awdl.on) {
+		return (EBUSY);				/* (wifi_mon or AWDL: the radio is listening on one channel) */
+	}
 	if ((error = station_up()) != 0) {
 		return (error);
 	}
@@ -778,7 +1120,7 @@ boundary_heard(void (*each)(const struct hakios_sta_bss *, void *), void *contex
 static int
 boundary_join(const struct hakios_sta_join *what)
 {
-	int error = station_join(what);
+	int error = mon.on || awdl.on ? EBUSY : station_join(what);
 
 	c.last_error = error;
 	return (error);
@@ -871,6 +1213,14 @@ lx_cfg_begin(void)
 	lx_os_station(&boundary);
 	lx_tell("lx: the station is the kernel's to ask: scans%s\n", lx_brcmf_reached(8) ? " and joining" :
 	    "; not joining (brcmfmac=8)");
+	if ((mon.channel = lx_os_option("wifi_mon")) != 0) {
+		if (mon.channel > 13 || lx_os_thread("lx-monitor", mon_runs, NULL) != 0) {
+			lx_tell("lx: wifi_mon=%u: no monitor (a 2.4 GHz channel, 1 to 13)\n", mon.channel);
+			mon.channel = 0;
+		} else {
+			lx_tell("lx: wifi_mon=%u: monitor mode in 20 s, for %u s\n", mon.channel, MON_SECONDS);
+		}
+	}
 }
 
 /* lx_stop(): the station taken back (when no call of the kernel's is under way), the network left, the interface down */
