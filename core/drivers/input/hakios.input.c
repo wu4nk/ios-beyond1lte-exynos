@@ -92,6 +92,14 @@ static thread_call_t exit_call;
  * still first.
  */
 static TUNABLE(uint32_t, touch_move_us, "touch_move_us", 8333);
+/*
+ * b1v192: and a MOVE wakes it touch_batch_us after it came (1000; 0: at once), so that the other fingers' MOVEs of the
+ * same read of the chip (s6sy761 read_events(): one after another, microseconds apart) go with it: one frame for all
+ * the fingers that moved (userland/src/inject.c). Woken by the first, the reader took it alone and the next finger's
+ * MOVE waited a whole touch_move_us: frames alternating between the two fingers, each with the other one standing
+ * still at a new time -- iOS's speed of each finger 0, then twice what it was: two fingers' swipes "hơi loạn, chậm".
+ */
+static TUNABLE(uint32_t, touch_batch_us, "touch_batch_us", 1000);
 static thread_call_t move_call;
 static uint64_t move_woken;                     /* when a MOVE last woke the reader (absolute time) */
 static bool move_armed;                         /* move_call set to wake it */
@@ -163,13 +171,16 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 		count_fingers(type, finger);
 	}
 	if (type == HAKIOS_TOUCH_MOVE && touch_move_us != 0 && move_call != NULL) {
-		uint64_t interval, now = t->time;
+		uint64_t interval, batch, now = mach_absolute_time();
 
 		nanoseconds_to_absolutetime((uint64_t)touch_move_us * NSEC_PER_USEC, &interval);
-		if (now - move_woken < interval) {
+		nanoseconds_to_absolutetime((uint64_t)touch_batch_us * NSEC_PER_USEC, &batch);
+		if (now - move_woken < interval || batch != 0) {
 			if (!move_armed) {
+				uint64_t due = now - move_woken < interval ? move_woken + interval : now;
+
 				move_armed = true;
-				thread_call_enter_delayed(move_call, move_woken + interval);
+				thread_call_enter_delayed(move_call, due > now + batch ? due : now + batch);
 			}
 			lck_mtx_unlock(&touch_lock);
 			return;                 /* (queued; move_due() wakes the reader) */

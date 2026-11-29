@@ -25,6 +25,19 @@ int main(void)
     post(HAKIOS_BUTTON_DOWN, 1, 3, 1);
     post(HAKIOS_TOUCH_MOVE, 1, 4, 1);
     assert(tail == 4 && replaced == 0);
+    /* two fingers down, their MOVEs in turn: one pending MOVE each, in their order; not past a DOWN or an UP */
+    head = tail = replaced = 0;
+    post(HAKIOS_TOUCH_DOWN, 0, 1, 1);
+    post(HAKIOS_TOUCH_DOWN, 1, 2, 1);
+    for (unsigned i = 3; i < 103; i += 2) {
+        post(HAKIOS_TOUCH_MOVE, 0, i, 1);
+        post(HAKIOS_TOUCH_MOVE, 1, i + 1, 1);
+    }
+    assert(tail == 4 && replaced == 98);
+    assert(queue[2].finger == 0 && queue[2].x == 101 && queue[3].finger == 1 && queue[3].x == 102);
+    post(HAKIOS_TOUCH_UP, 1, 103, 1);
+    post(HAKIOS_TOUCH_MOVE, 0, 104, 1);
+    assert(tail == 6 && replaced == 98 && queue[5].x == 104);
     head = tail = replaced = 0;
     post(HAKIOS_TOUCH_MOVE, 0, 1, 0);
     post(HAKIOS_TOUCH_MOVE, 0, 2, 0);
@@ -37,5 +50,5 @@ int main(void)
     post(HAKIOS_TOUCH_UP, 0, 4, 1);
     assert(tail - head == 3 && replaced == 1);
     assert(queue[UINT32_MAX % 512].type == HAKIOS_TOUCH_MOVE && queue[UINT32_MAX % 512].x == 3);
-    puts("Touch queue: stalled consumer, transitions, different fingers, buttons, disabled mode and counter wrap passed");
+    puts("Touch queue: stalled consumer, transitions, different fingers, two fingers in turn, buttons, disabled mode and counter wrap passed");
 }

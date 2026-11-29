@@ -1009,18 +1009,24 @@ keep_screen(IOHIDEventSystemClientRef client, IOHIDServiceClientRef screen, stru
 	return screen;
 }
 
-/* One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. */
-static void
-send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+/*
+ * b1v192: what each finger's next frame says has changed of it (DIGITIZER_POSITION, or RANGE | TOUCH): the MOVEs of
+ * one read (the chip's one report of every finger, together: the kernel's touch_batch_us) go out as one frame, every
+ * finger that moved marked in it. One frame each, the fingers took turns: in the one frame the other finger stood
+ * still at a new time, iOS's speed of each finger went 0, then twice -- a two-finger swipe "hơi loạn, chậm".
+ */
+static uint32_t frame_change[MAX_FINGERS];
+
+/* A sample into the fingers' state, for the next frame; false: not one for us (a finger that is not down). */
+static bool
+take_touch(const struct hakios_touch *t)
 {
-	uint32_t change = t->type == HAKIOS_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
-	IOHIDEventRef hand, finger;
-	bool any = false;
 	unsigned f = t->finger;
 
 	if (f >= MAX_FINGERS || (t->type != HAKIOS_TOUCH_DOWN && !fingers[f].touching)) {
-		return;
+		return false;
 	}
+	frame_change[f] |= t->type == HAKIOS_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
 	fingers[f].touching = t->type != HAKIOS_TOUCH_UP;
 	fingers[f].x = t->x / 65535.0;
 	fingers[f].y = t->y / 65535.0;
@@ -1028,24 +1034,38 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
 		fingers[f].edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
 		    fingers[f].y > 1 - EDGE_BOTTOM;
 	}
+	return true;
+}
+
+/* One frame of the touch screen at `time`: the hand (where finger f is), and under it every finger that is down or
+ * has just lifted, each with what has changed of it since the last frame. */
+static void
+send_frame(IOHIDServiceClientRef screen, uint64_t time, unsigned f)
+{
+	uint32_t change = 0;
+	IOHIDEventRef hand, finger;
+	bool any = false;
+
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
 		any |= fingers[i].touching;
+		change |= frame_change[i];
 	}
 
-	hand = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0, change & ~DIGITIZER_RANGE, 0, fingers[f].x,
+	hand = IOHIDEventCreateDigitizerEvent(NULL, time, DIGITIZER_HAND, 0, 0, change & ~DIGITIZER_RANGE, 0, fingers[f].x,
 	    fingers[f].y, 0, 0, 0, 0, any, any, 0);
 	IOHIDEventSetIntegerValue(hand, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
 	IOHIDEventSetIntegerValue(hand, FIELD_IS_BUILT_IN, 1);
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
-		if (!fingers[i].touching && i != f) {
+		if (!fingers[i].touching && frame_change[i] == 0) {
 			continue;
 		}
-		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, i + 1, i + 2,
-		    (i == f ? change : 0) | (fingers[i].edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
+		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, time, i + 1, i + 2,
+		    frame_change[i] | (fingers[i].edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
 		    fingers[i].touching ? 1.0 : 0.0, 0, fingers[i].touching, fingers[i].touching, 0);
 		IOHIDEventSetIntegerValue(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
 		IOHIDEventAppendEvent(hand, finger, 0);
 		CFRelease(finger);
+		frame_change[i] = 0;
 	}
 	IOHIDVirtualServiceClientDispatchEvent(screen, hand);
 	CFRelease(hand);
@@ -1539,7 +1559,8 @@ input_thread(__unused void *arg)
 	IOHIDEventSystemClientRef client = NULL;
 	IOHIDServiceClientRef screen = NULL, buttons = NULL;
 	struct service *screen_made = NULL;
-	struct hakios_touch t;
+	struct hakios_touch batch[16];
+	ssize_t got;
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
 	int device;
 
@@ -1590,37 +1611,57 @@ input_thread(__unused void *arg)
 		return NULL;
 	}
 
-	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
-		uint64_t read_at = mach_absolute_time();
+	while ((got = read(device, batch, sizeof(batch))) >= (ssize_t)sizeof(batch[0])) {
+		uint64_t read_at = mach_absolute_time(), moved_at = 0;
+		unsigned n = (unsigned)(got / (ssize_t)sizeof(batch[0]));
+		unsigned moved = 0, last = 0;               /* moved: the fingers whose MOVE waits for this read's frame */
 
-		if (count++ < 4) {
-			say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
+		for (unsigned k = 0; k < n; k++) {
+			struct hakios_touch t = batch[k];
+
+			/* b1v192: the MOVEs so far go in one frame before anything else, and before a finger's second MOVE */
+			if (moved != 0 && (t.type != HAKIOS_TOUCH_MOVE || t.finger >= MAX_FINGERS || (moved & (1u << t.finger)))) {
+				send_frame(screen, moved_at, last);
+				moved = 0;
+			}
+			if (count++ < 4) {
+				say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
+			}
+			if (t.type > HAKIOS_TOUCH_UP) {
+				if (buttons != NULL) {
+					send_button(buttons, &t);
+				}
+			} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
+				/*
+				 * The display is off and a tap is to wake it. The lock button is what wakes it here:
+				 * press it for the finger, and keep the rest of this touch to ourselves.
+				 */
+				struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+
+				send_button(buttons, &press);
+				press.type = HAKIOS_BUTTON_UP;
+				send_button(buttons, &press);
+				waking |= 1u << (t.finger & 31);
+			} else if (waking & (1u << (t.finger & 31))) {
+				if (t.type == HAKIOS_TOUCH_UP) {
+					waking &= ~(1u << (t.finger & 31));
+				}
+			} else if (take_touch(&t)) {
+				if (t.type == HAKIOS_TOUCH_MOVE) {
+					moved |= 1u << t.finger;
+					moved_at = t.time > moved_at ? t.time : moved_at;
+					last = t.finger;
+				} else {
+					send_frame(screen, t.time, t.finger);
+				}
+				if (touch_latency) {
+					say("tl: i %u posted %llu read %llu sent %llu\n", t.type, micros(t.time), micros(read_at),
+					    micros(mach_absolute_time()));
+				}
+			}
 		}
-		if (t.type > HAKIOS_TOUCH_UP) {
-			if (buttons != NULL) {
-				send_button(buttons, &t);
-			}
-		} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
-			/*
-			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
-			 * press it for the finger, and keep the rest of this touch to ourselves.
-			 */
-			struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-			send_button(buttons, &press);
-			press.type = HAKIOS_BUTTON_UP;
-			send_button(buttons, &press);
-			waking |= 1u << (t.finger & 31);
-		} else if (waking & (1u << (t.finger & 31))) {
-			if (t.type == HAKIOS_TOUCH_UP) {
-				waking &= ~(1u << (t.finger & 31));
-			}
-		} else {
-			send_touch(screen, &t);
-			if (touch_latency) {
-				say("tl: i %u posted %llu read %llu sent %llu\n", t.type, micros(t.time), micros(read_at),
-				    micros(mach_absolute_time()));
-			}
+		if (moved != 0) {
+			send_frame(screen, moved_at, last);
 		}
 	}
 	say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
