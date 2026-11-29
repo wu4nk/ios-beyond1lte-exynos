@@ -1,0 +1,80 @@
+--- a/src/gallium/frontends/osmesa/osmesa.c
++++ b/src/gallium/frontends/osmesa/osmesa.c
+@@ -87,7 +87,7 @@
+ osmesa_create_screen(void);
+ 
+ extern struct pipe_resource *
+-osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface);
++osmesa_surface_resource(struct pipe_screen *screen, uint64_t image);
+ 
+ 
+ 
+@@ -163,8 +163,9 @@
+ osmesa_st_get_egl_image(struct pipe_frontend_screen *fscreen, void *image,
+                         struct st_egl_image *out)
+ {
++   /* (the surface's ID, and above it the format the texture is to have: osmesa_target.c) */
+    out->texture = osmesa_surface_resource(fscreen->screen,
+-                                          (uint32_t)(uintptr_t)image);
++                                          (uint64_t)(uintptr_t)image);
+    if (!out->texture)
+       return false;
+    out->format = out->texture->format;
+--- a/src/gallium/targets/osmesa/osmesa_target.c
++++ b/src/gallium/targets/osmesa/osmesa_target.c
+@@ -106,30 +106,48 @@
+ 
+ 
+ struct pipe_resource *
+-osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface);
++osmesa_surface_resource(struct pipe_screen *screen, uint64_t image);
+ 
+ /*
+  * The memory of an IOSurface as a texture, to draw into and to draw with (Darwin on redwood):
+- * the kernel's GPU driver makes a buffer of the surface. NULL: the screen is not the GPU's, or
+- * the surface is not one plane of 32-bit pixels, blue first, in rows the GPU can address.
++ * the kernel's GPU driver makes a buffer of the surface. `image` is the surface's ID, and in its
++ * bits 32..39 the format the texture is to have -- the one the program gave for the surface's
++ * pixels (userland/src/eagl.c surface_format_code()), as a copy of them would have:
++ *   0 BGRA bytes (the surface's own pixels must be 'BGRA'; drawn into as well)
++ *   1 alpha, 2 luminance, 3 luminance and alpha, 4 red, 5 red and green, one byte each
++ *     (label glyphs 'A008', symbols 'LA08': only drawn with)
++ * NULL: the screen is not the GPU's, the driver cannot sample that format, or the surface is
++ * not one plane in rows the GPU can address -- the caller copies then.
+  */
+ struct pipe_resource *
+-osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface)
++osmesa_surface_resource(struct pipe_screen *screen, uint64_t image)
+ {
+ #ifdef OSMESA_GPU
++   static const enum pipe_format formats[] = {
++      PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_A8_UNORM, PIPE_FORMAT_L8_UNORM,
++      PIPE_FORMAT_L8A8_UNORM, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8G8_UNORM,
++   };
++   static const unsigned bytes[] = { 4, 1, 1, 2, 1, 2 };
++   uint32_t surface = (uint32_t)image;
++   unsigned want = (unsigned)(image >> 32) & 0xff;
+    struct hakios_drm_surface s = { .surface = surface };
+    struct pipe_resource templ = {
+       .target = PIPE_TEXTURE_2D,
+-      .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+       .depth0 = 1,
+       .array_size = 1,
+-      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+    };
+    struct winsys_handle handle = { .type = WINSYS_HANDLE_TYPE_FD };
+ 
++   if (want >= sizeof(formats) / sizeof(formats[0]))
++      return NULL;
++   templ.format = formats[want];
++   templ.bind = want == 0 ? PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET : PIPE_BIND_SAMPLER_VIEW;
+    if (gpu_fd < 0 || hakios_drm_surface(gpu_fd, &s) != 0)
+       return NULL;
+-   if (s.pixel_format != 0x42475241 /* 'BGRA' */ || s.planes != 0)
++   if ((want == 0 && s.pixel_format != 0x42475241 /* 'BGRA' */) || s.planes != 0)
++      return NULL;
++   if (s.row_bytes < s.width * bytes[want] ||
++       !screen->is_format_supported(screen, templ.format, PIPE_TEXTURE_2D, 0, 0, templ.bind))
+       return NULL;
+    /* (the surface comes in as Linux's buffers come in by file descriptor: see hakios-drm) */
+    templ.width0 = s.width;
