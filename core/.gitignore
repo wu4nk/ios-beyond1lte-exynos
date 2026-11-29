@@ -126,3 +126,10 @@ __pycache__/
 
 # Android platform-tools for xl on a Mac (tools/macos-bin/README.md): not part of the repository
 /tools/macos-bin/platform-tools
+
+# The Galaxy S10 port (github.com/wu4nk/ios-beyond1lte-exynos): its device directory, the AirDrop daemon and the
+# open libraries the voice path builds in (speexdsp: BSD, AMR: Apache 2.0). Firmware, the device identity and the
+# phone's GPT stay out (fw-*, xnuloader/identity.h, gpt-backup.bin are ignored above).
+!/devices/beyond1lte/
+!/userland/awdl/
+!/userland/third_party/

@@ -41,3 +41,5 @@ known_hosts
 __pycache__/
 .DS_Store
 Thumbs.db
+# the Galaxy S10's BCM4375 Wi-Fi/Bluetooth firmware, dumped from the user's own phone (Samsung/Broadcom, not redistributable)
+/bcm4375/
