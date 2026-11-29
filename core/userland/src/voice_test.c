@@ -1,6 +1,6 @@
 /*
  * voice_test SECONDS (b1v181): a test of a VoLTE call's voice path without the audio server, for the kernel's self-test
- * calls (boot-arg s10_volte_test: otherwise it does nothing at once). It waits up to SECONDS for a call on
+ * calls (boot-arg s10_vt: otherwise it does nothing at once). It waits up to SECONDS for a call on
  * /dev/hakios-voice, then for 25 s takes the far end's payloads and decodes them as the audio plug-in does
  * (voice_amr.cpp, on the phone's own CPU), and sends a 440 Hz tone of ours encoded in its place. It says what came: the
  * frames, how loud, and a hash of the first 300 frames' samples, to be compared with the host's decoding of the same
@@ -89,18 +89,24 @@ main(int argc, char **argv)
 	int wait = argc > 1 ? atoi(argv[1]) : 120, fd = -1;
 	struct hakios_voice_call c = { 0 };
 
-	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 || strstr(args, "s10_volte_test=") == NULL) {
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 || strstr(args, "s10_vt=") == NULL) {
 		return 0;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	/*
 	 * b1v183: the microphone, read as the audio server reads it (896 frames every 18.7 ms), twice for 8 s with 5 s
-	 * between (the kernel stops the capture 3 s after a close): with s10_mab=1 the first capture is the old way, the
+	 * between (the kernel stops the capture 3 s after a close): with s10_ab=1 the first capture is the old way, the
 	 * second whole periods, and the kernel's "s10 mic:" lines count the frames read before WDMA1 wrote them
 	 */
-	if (strstr(args, "s10_mab=1") != NULL) {
+	{       /* (b1v185: every self test; s10_ab=1 also makes the kernel alternate how it reads, a capture each) */
 		for (int round = 0; round < 2; round++) {
 			int mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+			/*
+			 * b1v186: a 997 Hz tone on the speaker meanwhile: on a clean sine every sample the link reads wrong stands
+			 * out (the kernel alternates the bit clock's polarity a capture each with s10_ab=1)
+			 */
+			int spk = open("/dev/hakios-audio", O_WRONLY | O_NONBLOCK);
+			long tph = 0;
 			unsigned long long got = 0, reads = 0;
 			int16_t buf[896];
 			double m0 = now_s(), mnext = m0;
@@ -115,6 +121,14 @@ main(int argc, char **argv)
 					continue;
 				}
 				mnext += 896.0 / 48000;
+				for (int rep = 0; spk >= 0 && rep < (tph == 0 ? 3 : 1); rep++) {
+					int16_t tone[896 * 2];
+
+					for (int i = 0; i < 896; i++, tph++) {
+						tone[2 * i] = tone[2 * i + 1] = (int16_t)(6000 * sin(2 * M_PI * 997 * tph / 48000.0));
+					}
+					(void)write(spk, tone, sizeof(tone));
+				}
 				ssize_t n = read(mic, buf, sizeof(buf));
 
 				reads++;
@@ -124,6 +138,9 @@ main(int argc, char **argv)
 				got += n > 0 ? (unsigned long long)n / 2 : 0;
 			}
 			close(mic);
+			if (spk >= 0) {
+				close(spk);
+			}
 			save(round == 0 ? "/private/var/log/hakios-mic-1.raw" : "/private/var/log/hakios-mic-2.raw", mic_kept, got < MIC_KEEP ? got : MIC_KEEP);
 			printf("voice_test: the microphone, capture %d: %llu reads, %llu frames\n", round + 1, reads, got);
 			sleep(5);

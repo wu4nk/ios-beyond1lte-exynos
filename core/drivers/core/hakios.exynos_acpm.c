@@ -45,6 +45,7 @@
  * answers, the timeout). All GPL: read for these facts, not one line copied.
  */
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -56,7 +57,9 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
 
-#define MBOX_PA         0x14100000UL
+#define MBOX_PA         mbox_pa
+#define MBOX_PA_9810    0x14100000UL
+#define MBOX_PA_9820    0x15900000UL    /* (exynos-woa Exynos9820.h: the live DT's acpm_ipc reg[0]) */
 #define MBOX_INTGR0     0x08
 #define MBOX_INTCR1     0x20
 #define MBOX_INTMR1     0x24
@@ -64,7 +67,11 @@ extern void delay(int usec);
 #define SRAM_PA         0x02039000UL
 #define SRAM_SIZE       0x30000
 #define SRAM_FIRST      0x3000          /* below: pages that fault; not mapped, never read */
-#define INITDATA        0x7F00
+#define INITDATA        initdata
+#define INITDATA_9810   0x7F00
+#define INITDATA_9820   0x7000          /* (the live DT's acpm_ipc initdata-base) */
+static unsigned long mbox_pa = MBOX_PA_9810;
+static uint32_t initdata = INITDATA_9810;
 
 #define ID_CHANNELS     0x08
 #define ID_NCHANNELS    0x0C
@@ -194,12 +201,29 @@ drain(struct channel *c, uint32_t id)
 	wr(mbox, MBOX_INTCR1, 1u << id);
 }
 
+static uint32_t fvmap_offset = 0x6700;  /* (the DVFS plugin's map, below: the S9's; the S10's set here) */
+
 static bool
 acpm_setup(int (*say)(const char *, ...))
 {
 	uint32_t table, count, ap_max;
 	char version[26], built[26];
 
+	{
+		/* the Galaxy S10 (the loader's platform beyond1lte, Exynos 9820): its mailbox and table elsewhere */
+		DTEntry node;
+		void const *prop;
+		unsigned int size;
+
+		if (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
+		    SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess && size > 0 &&
+		    strncmp(prop, "beyond1lte", size) == 0) {
+			mbox_pa = MBOX_PA_9820;
+			initdata = INITDATA_9820;
+			fvmap_offset = 0xa400;  /* (the S10's device tree, read from TWRP: acpm { fvmap_offset = <0xa400>; }) */
+			say("acpm: the Exynos 9820's: the mailbox at %#lx, the table at SRAM +%#x\n", mbox_pa, initdata);
+		}
+	}
 	mbox = ml_io_map(MBOX_PA, 0x1000);
 	sram = ml_io_map(SRAM_PA + SRAM_FIRST, SRAM_SIZE - SRAM_FIRST);
 	if (mbox == 0 || sram == 0) {
@@ -468,7 +492,7 @@ hakios_acpm_dvfs_set(uint32_t index, uint32_t khz)
 #define PL_FWSIZE       0x24
 #define PL_STAYS        0x28
 #define PL_NAME         0x2C
-#define FVMAP_OFFSET    0x6700          /* the device tree's acpm { fvmap_offset = <26368>; } */
+#define FVMAP_OFFSET    fvmap_offset    /* the device tree's acpm { fvmap_offset }: 0x6700 on the S9, 0xa400 on the S10 */
 #define FV_HEADER       24
 #define FV_NUM_LV       0x01
 #define FV_O_RATEVOLT   0x14
@@ -611,5 +635,151 @@ hakios_exynos_dvfs_start(void)
 			printf("%s", line);
 			loader_log_line(line);
 		}
+	}
+}
+
+
+/*
+ * A DVFS domain's whole entry in the fvmap, said, with the live values of its clock registers (Samsung's fvmap.h,
+ * cal-if/fvmap.c fvmap_copy_from_sram): the header (+0 type, +1 levels, +2 members, +3 PLLs, +4 muxes, +5 dividers,
+ * +6 gear ratio, +8 the boot's level, +0x12 the members' list, +0x14 the rates, +0x16 the per-level values); each member
+ * a 16-bit offset to a pll_header whose first word is the register's address as the APM sees it (the AP's physical
+ * address + 0x90000000: fvmap.c takes 0x90000000 off; run t: 0xad030120, CMU_CPUCL1's PLL); the per-level values one byte per
+ * member and level (a PLL's: its index into the PMS list; a mux's or divider's: the field's value). Only read: the
+ * registers are read where they lie between 0x1a000000 and 0x1e000000 (the clock units), nothing anywhere else.
+ */
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+void
+hakios_acpm_fvmap_dump(uint32_t index, int (*say)(const char *, ...))
+{
+	uint32_t plugins, count, map = 0, header, members, levels, o_members, o_tables;
+
+	if (!acpm_ready) {
+		return;
+	}
+	plugins = srd(INITDATA + ID_PLUGINS);
+	count = srd(INITDATA + ID_NPLUGINS);
+	if (count == 0 || count > 32 || !sram_ok(plugins, count * PL_SIZE)) {
+		return;
+	}
+	for (uint32_t i = 0; i < count && map == 0; i++) {
+		uint32_t p = plugins + i * PL_SIZE, at_name = srd(p + PL_NAME), base = srd(p + PL_BASE) & ~1u;
+		char name[24];
+
+		if (at_name == 0 || !sram_ok(at_name & ~3u, sizeof(name) + 4) || !printable(at_name, sizeof(name) - 1)) {
+			continue;
+		}
+		copy_string(at_name, name, sizeof(name));
+		if (names_dvfs(name)) {
+			map = base + (srd8(p + PL_ATTACHED) ? FVMAP_OFFSET : srd(p + PL_FWSIZE));
+		}
+	}
+	header = map + index * FV_HEADER;
+	if (map == 0 || !sram_ok(header & ~3u, FV_HEADER + 4)) {
+		say("acpm: fvmap dump: no map\n");
+		return;
+	}
+	levels = srd8(header + 1);
+	members = srd8(header + 2);
+	o_members = srd16(header + 0x12);
+	o_tables = srd16(header + 0x16);
+	say("acpm: fvmap dump: domain %u: type %u, %u levels, %u members (%u PLLs, %u muxes, %u dividers), gear %u, boot level %u; "
+	    "members at +%#x, values at +%#x\n", index, srd8(header), levels, members, srd8(header + 3), srd8(header + 4),
+	    srd8(header + 5), srd16(header + 6), srd8(header + 8), o_members, o_tables);
+	if (members == 0 || members > 16 || levels == 0 || levels > 32 || !sram_ok(map + o_members, members * 2) ||
+	    !sram_ok(map + o_tables, members * levels)) {
+		return;
+	}
+	for (uint32_t m = 0; m < members; m++) {
+		uint32_t ph = map + srd16(map + o_members + 2 * m), addr = sram_ok(ph & ~3u, 8) ? srd(ph) : 0;
+		uint32_t phys = addr - 0x90000000u, live = 0;  /* (fvmap.c's member_addr: the AP's address itself) */
+		char row[200];
+		int at = 0;
+		bool read = phys >= 0x1a000000u && phys < 0x1e000000u;
+
+		if (read) {
+			vm_offset_t page = ml_io_map(phys & ~0xfffu, 0x1000);
+
+			read = page != 0;
+			if (read) {
+				live = *(volatile uint32_t *)(page + (phys & 0xfff));
+			}
+		}
+		for (uint32_t l = 0; l < levels && at < (int)sizeof(row) - 8; l++) {
+			at += snprintf(row + at, sizeof(row) - (size_t)at, " %u", srd8(map + o_tables + l * members + m));
+		}
+		say("acpm: fvmap dump: domain %u member %u: register %#x (the APM's %#x), now %s%#x; per level:%s\n", index, m,
+		    phys, addr, read ? "" : "not read ", live, row);
+	}
+}
+
+
+/*
+ * The A55s' and A75s' clock registers said, only the ones Samsung's map names (cal-if/exynos9820/cmucal-sfr.c: reading
+ * an offset it does not name raised an SError, run u), and their SMPL_WARN halving undone. Samsung's kernel (TWRP's too:
+ * cal_data.c exynos9820_set_cmu_smpl_warn) turns on, in each cluster's CLKDIV2PH (CPUCL0 +0x840, CPUCL1 +0x830), bit 0
+ * (the clock halved while the PMIC's SMPL_WARN, a battery-voltage warning, is up) and unmasks bit 7 (SMPL_INT). A power-off
+ * leaves it off; a restart from TWRP leaves it on: the A75s then ran at half the APM's rate (run t: PLL_CON0 0xa0f30310 =
+ * 26 MHz x 243 / 3 = 2106 MHz, 1052 MHz measured). Undone here as the UEFI and a power-off leave it: bit 0 cleared, bit 7
+ * set (masked). With s10_div2=1 left as it is.
+ */
+#define CMU_CPUCL0      0x1d020000u
+#define CMU_CPUCL1      0x1d030000u
+
+void
+hakios_s10_cmu_check(const char *when, bool undo, int (*say)(const char *, ...))
+{
+	/*
+	 * Every register Samsung's map names in CMU_CPUCL1 (cmucal-sfr.c), but +0x100/+0x108 (run u faulted near there), and
+	 * CLKDIV2PH; then CMU_CPUCL0's clock path (its PLL at +0x160, not the APLL at +0x100: run v faulted on CPUCL0's first
+	 * read, +0x100). Each said before it is read, so a fault names its register. The A75s' divider DIV_CLK_CPUCL1_CPU
+	 * (+0x1804) has no ratio field Samsung's kernel may set (cmucal-node.c: EMPTY_CAL_ID): the hardware's own.
+	 */
+	static const struct { uint32_t base, off; const char *name; } regs[] = {
+		{ CMU_CPUCL1, 0x0, "PLL_LOCKTIME" }, { CMU_CPUCL1, 0x120, "PLL_CON0_PLL_CPUCL1" },
+		{ CMU_CPUCL1, 0x800, "CONTROLLER_OPTION" }, { CMU_CPUCL1, 0x830, "CLKDIV2PH" },
+		{ CMU_CPUCL1, 0x1000, "MUX_CLK_CPUCL1_PLL" }, { CMU_CPUCL1, 0x1004, "MUX_CPUCL1_CMUREF" },
+		{ CMU_CPUCL1, 0x1800, "DIV_CLK_CPUCL1_CMUREF" }, { CMU_CPUCL1, 0x1804, "DIV_CLK_CPUCL1_CPU" },
+		{ CMU_CPUCL1, 0x2000, "GAT_CMU_PCLK" }, { CMU_CPUCL1, 0x2004, "GAT_CPUCL1_SCLK" },
+		{ CMU_CPUCL1, 0x200c, "GATE_CLK_CPUCL1_CPU" }, { CMU_CPUCL1, 0x3000, "DMYQCH_CMUREF" },
+		{ CMU_CPUCL1, 0x3004, "DMYQCH_QCH_MID" }, { CMU_CPUCL1, 0x3010, "QCH_SHORTSTOP" },
+		{ CMU_CPUCL1, 0x3014, "QCH_CMU_CPUCL1" },
+		{ CMU_CPUCL0, 0x160, "CPUCL0 PLL_CON0_PLL_CPUCL0" }, { CMU_CPUCL0, 0x840, "CPUCL0 CLKDIV2PH" },
+		{ CMU_CPUCL0, 0x1000, "CPUCL0 MUX_CLK_CPUCL0_PLL" }, { CMU_CPUCL0, 0x1008, "CPUCL0 MUX_PLL_CPUCL0" },
+		{ CMU_CPUCL0, 0x1818, "CPUCL0 DIV_CLK_CPUCL0_CPU" },
+	};
+	static vm_offset_t map0, map1;
+	uint32_t keep = 0, div2 = 0;
+
+	PE_parse_boot_argn("s10_div2", &keep, sizeof(keep));
+	if (map1 == 0) {
+		map1 = ml_io_map(CMU_CPUCL1, 0x4000);
+	}
+	if (map0 == 0) {
+		map0 = ml_io_map(CMU_CPUCL0, 0x2000);
+	}
+	if (map0 == 0 || map1 == 0) {
+		return;
+	}
+	for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
+		vm_offset_t at = (regs[r].base == CMU_CPUCL1 ? map1 : map0) + regs[r].off;
+		uint32_t v;
+
+		say("cmu: %s: reading %s (%#x)\n", when, regs[r].name, regs[r].base + regs[r].off);
+		v = *(volatile uint32_t *)at;
+		say("cmu: %s: %s = %#x\n", when, regs[r].name, v);
+		if (regs[r].base == CMU_CPUCL1 && regs[r].off == 0x120) {
+			uint32_t p = (v >> 8) & 0x3f;
+
+			say("cmu: %s: the A75s' PLL at %u MHz\n", when, ((v >> 16) & 0x3ff) * 26 / (p ? p : 1) >> (v & 7));
+		}
+		if (regs[r].base == CMU_CPUCL1 && regs[r].off == 0x830) {
+			div2 = v;
+		}
+	}
+	if (undo && (div2 & 1) && !keep) {
+		*(volatile uint32_t *)(map1 + 0x830) = (div2 & ~1u) | 0x80u;
+		say("cmu: CPUCL1: SMPL halving turned off (CLKDIV2PH %#x -> %#x)\n", div2, *(volatile uint32_t *)(map1 + 0x830));
 	}
 }

@@ -127,7 +127,8 @@ lx_brcmf_identify(void *ctx, u32 chip, u32 chiprev)
 		lx_tell("lx: %s now reads %#x\n", on[i].what, after);
 	}
 	for (i = 0; i < sizeof(cis) / 4; i++) {
-		u32 word = lx_brcmf_bp_read32(ctx, 0x18011110 + 4 * i);
+		/* (the BCM4375's CIS starts a line later: Samsung's dhd_pcie.c for it reads 0x18011120..0x18011177) */
+		u32 word = lx_brcmf_bp_read32(ctx, (chip == 0x4375 ? 0x18011120 : 0x18011110) + 4 * i);
 
 		cis[4 * i] = word & 0xff;
 		cis[4 * i + 1] = (word >> 8) & 0xff;

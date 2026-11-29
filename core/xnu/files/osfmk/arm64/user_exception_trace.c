@@ -84,6 +84,17 @@ user_exception_trace(exception_type_t exception, mach_exception_data_t code, mac
 			blastdoor_said++;
 		}
 	}
+	if (!user_exception_trace_enabled) {
+		/* without systrace: Messages' BlastDoor only (it traps on every SMS in, b1v119), a few times */
+		static uint32_t blastdoor_said;
+		struct proc *p = get_bsdtask_info(get_threadtask(thread));
+		const char *name = p ? proc_name_address(p) : NULL;
+
+		if (name == NULL || strstr(name, "BlastDoor") == NULL || blastdoor_said >= 4) {
+			return;
+		}
+		blastdoor_said++;
+	}
 	if (exception != EXC_BAD_ACCESS && exception != EXC_BAD_INSTRUCTION && exception != EXC_ARITHMETIC &&
 	    exception != EXC_BREAKPOINT && exception != EXC_GUARD) {
 		return;

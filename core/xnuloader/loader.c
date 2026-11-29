@@ -374,6 +374,81 @@ static void hc_take_back(const char *when);
  */
 static uint64_t ram_log_base, ram_log_size;     /* the platform's; 0: none */
 
+/*
+ * The Galaxy S10: a reset there (the watchdog's, a hang's, the kernel's own UFS driver wedging the storage) can come
+ * before the next write above, and S-Boot gives TWRP a pstore of its own after it: the run's log was lost twice
+ * (b1v060/b1v061). So the same log also goes into the exynos-woa UEFI's reserved RAM, which a warm reset leaves alone
+ * (Beyond0LteBootLog.h: WINPRAM 0x8FE00000, 1 MB; +0x40000..+0xC0000 its PC samples, the first 64 KB its own rings):
+ * 256 KB at +0xC0000, a header and the head and tail of the log. state 1 while a kernel runs, 2 once it came back.
+ * The next start of the loader finds a 1 and writes it to \EFI\hakios\lastrun.log (pram_log_save).
+ */
+#define PRAM_LOG_PA     0x8FEC0000ULL
+#define PRAM_LOG_SIZE   0x40000ULL
+#define PRAM_LOG_MAGIC  0x474C4B48u     /* "HKLG" */
+struct pram_log { uint32_t magic, state, len, seq; };
+static int pram_log_on;                 /* beyond1lte */
+static int pram_log_returned;           /* the kernel came back (state 2; 3 once loader.log is written) */
+static int pram_last_nufs_ok;           /* the last run's log: the kernel's own UFS driver switched, and nothing went wrong */
+
+static int
+pram_has(const uint8_t *data, uint64_t n, const char *what)
+{
+	uint64_t k = 0;
+
+	while (what[k] != 0) {
+		k++;
+	}
+	for (uint64_t i = 0; k != 0 && i + k <= n; i++) {
+		uint64_t j = 0;
+
+		while (j < k && data[i + j] == (uint8_t)what[j]) {
+			j++;
+		}
+		if (j == k) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+pram_log_write(void)
+{
+	struct pram_log *h = (struct pram_log *)(uintptr_t)PRAM_LOG_PA;
+	uint8_t *data = (uint8_t *)(uintptr_t)PRAM_LOG_PA + sizeof(*h);
+	uint64_t room = PRAM_LOG_SIZE - sizeof(*h), head = 8192, n = staged_len;
+	static const char cut[] = "\n[...]\n";
+
+	if (!pram_log_on) {
+		return;
+	}
+	if (n <= room) {
+		memcpy(data, staged_data, n);
+	} else {
+		memcpy(data, staged_data, head);
+		memcpy(data + head, cut, sizeof(cut) - 1);
+		memcpy(data + head + sizeof(cut) - 1, staged_data + n - (room - head - (sizeof(cut) - 1)),
+		    room - head - (sizeof(cut) - 1));
+		n = room;
+	}
+	h->magic = PRAM_LOG_MAGIC;
+	h->len = (uint32_t)n;
+	h->seq++;
+	clean_dcache(PRAM_LOG_PA, PRAM_LOG_PA + sizeof(*h) + n);
+}
+
+static void
+pram_log_state(uint32_t state)
+{
+	struct pram_log *h = (struct pram_log *)(uintptr_t)PRAM_LOG_PA;
+
+	if (pram_log_on) {
+		h->magic = PRAM_LOG_MAGIC;
+		h->state = state;
+		clean_dcache(PRAM_LOG_PA, PRAM_LOG_PA + sizeof(*h));
+	}
+}
+
 static void
 write_ram_log(void)
 {
@@ -398,6 +473,7 @@ write_ram_log(void)
 	h->start = 0;
 	h->size = (uint32_t)n;
 	clean_dcache(ram_log_base, ram_log_base + sizeof(*h) + n);
+	pram_log_write();
 }
 
 /*
@@ -529,6 +605,110 @@ write_file_log(void)
 	file->flush(file);
 	file->close(file);
 	root->close(root);
+}
+
+/*
+ * \EFI\hakios\nufs.try, beside the loader: made before a run with ufs=3 (the kernel's own UFS driver), removed when the
+ * kernel has come back with UEFI's list in the controller. Found at a start, the last such run never came back (its own
+ * driver wedged the controller, the phone reset): this run is ufs=2, and the file goes, so the next one tries again.
+ * op 0: is it there; 1: make it; 2: remove it. Only while UEFI owns the controller.
+ */
+static int
+nufs_marker(int op)
+{
+	static const efi_guid image_guid = EFI_LOADED_IMAGE_GUID, fs_guid = EFI_SIMPLE_FILE_SYSTEM_GUID;
+	static const char16 path[] = u"\\EFI\\hakios\\nufs.try";
+	efi_loaded_image *image = NULL;
+	efi_simple_fs *fs = NULL;
+	efi_file *root = NULL, *file = NULL;
+	int there = 0;
+
+	if (!hc_list_is_uefis() ||
+	    EFI_ERROR(BS->handle_protocol(IMAGE, &image_guid, (void **)&image)) || image == NULL || image->device == NULL ||
+	    EFI_ERROR(BS->handle_protocol(image->device, &fs_guid, (void **)&fs)) || fs == NULL ||
+	    EFI_ERROR(fs->open_volume(fs, &root)) || root == NULL) {
+		return 0;
+	}
+	if (!EFI_ERROR(root->open(root, &file, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && file != NULL) {
+		there = 1;
+		if (op == 2) {
+			file->remove(file);     /* (closes it) */
+		} else {
+			file->close(file);
+		}
+	} else if (op == 1) {
+		static const char note[] = "a ufs=3 run started; removed by the loader when the kernel gives the storage back\n";
+		uint64_t n = sizeof(note) - 1;
+
+		file = NULL;
+		if (!EFI_ERROR(root->open(root, &file, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+		    0)) && file != NULL) {
+			file->write(file, &n, (void *)note);
+			file->flush(file);
+			file->close(file);
+		}
+	}
+	root->close(root);
+	return there;
+}
+
+/*
+ * The last run's log from the reserved RAM (pram_log_write) when that run never came back (state 1): written to
+ * \EFI\hakios\lastrun.log, then the state cleared. Called at the start, while UEFI owns the storage.
+ */
+static void
+pram_log_save(void)
+{
+	static const efi_guid image_guid = EFI_LOADED_IMAGE_GUID, fs_guid = EFI_SIMPLE_FILE_SYSTEM_GUID;
+	static const char16 path[] = u"\\EFI\\hakios\\lastrun.log";
+	struct pram_log *h = (struct pram_log *)(uintptr_t)PRAM_LOG_PA;
+	efi_loaded_image *image = NULL;
+	efi_simple_fs *fs = NULL;
+	efi_file *root = NULL, *file = NULL;
+	uint64_t n;
+
+	if (!pram_log_on) {
+		return;
+	}
+	flush_dcache(PRAM_LOG_PA, PRAM_LOG_PA + sizeof(*h));
+	/* 1: the kernel never came back; 2: it came back, but its log never reached the ESP (b1v062: the write hung) */
+	if (h->magic != PRAM_LOG_MAGIC || (h->state != 1 && h->state != 2) || h->len == 0 ||
+	    h->len > PRAM_LOG_SIZE - sizeof(*h)) {
+		print("lastrun: %s\n", h->magic != PRAM_LOG_MAGIC ? "no log of an earlier run in the reserved RAM (a cold start)" :
+		    h->state == 3 ? "the last run came back and its log is loader.log" : "nothing to save");
+		return;
+	}
+	n = h->len;
+	flush_dcache(PRAM_LOG_PA, PRAM_LOG_PA + sizeof(*h) + n);
+	{
+		const uint8_t *d = (const uint8_t *)(uintptr_t)PRAM_LOG_PA + sizeof(*h);
+
+		/* (ended by the user's keys, or anything after the switch that was not the storage's doing) */
+		pram_last_nufs_ok = (pram_has(d, n, "nufs: step 5: switched") || pram_has(d, n, "mode NATIVE (")) &&
+		    !pram_has(d, n, "nufs: ABORTED") &&
+		    !pram_has(d, n, "mode NO STORAGE") && !pram_has(d, n, "is off from now on");
+		print("lastrun: the kernel's own UFS driver %s in that run\n", pram_last_nufs_ok ? "switched and held" :
+		    "did not switch, or failed");
+	}
+	if (EFI_ERROR(BS->handle_protocol(IMAGE, &image_guid, (void **)&image)) || image == NULL || image->device == NULL ||
+	    EFI_ERROR(BS->handle_protocol(image->device, &fs_guid, (void **)&fs)) || fs == NULL ||
+	    EFI_ERROR(fs->open_volume(fs, &root)) || root == NULL) {
+		return;
+	}
+	if (!EFI_ERROR(root->open(root, &file, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && file != NULL) {
+		file->remove(file);
+	}
+	file = NULL;
+	if (!EFI_ERROR(root->open(root, &file, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0)) &&
+	    file != NULL) {
+		file->write(file, &n, (uint8_t *)(uintptr_t)PRAM_LOG_PA + sizeof(*h));
+		file->flush(file);
+		file->close(file);
+		print("lastrun: the last run never came back: its log (%d bytes, write %d) saved as \\EFI\\hakios\\lastrun.log\n",
+		    n, (uint64_t)h->seq);
+	}
+	root->close(root);
+	pram_log_state(0);
 }
 
 static void
@@ -774,6 +954,7 @@ struct platform {
 	uint64_t recovery_pmu;           /* Samsung: the PMU whose INFORM registers send a restart into recovery (recovery_after_reset) */
 	uint32_t pmu_swreset;            /* ... and its SWRESET register's offset: the restart itself (platform_restart), 0: none */
 	uint32_t pmu_swreset_value;      /* ... the value written there, 0: 1 (the 9810's); the 9820 takes 2 at +0x3A00 */
+	uint32_t pmu_swreset_value;      /* ... the value written there, 0: 1 (the Exynos 9810's); the 9820's is 2 */
 	uint64_t gic_redist_size;        /* the redistributors' region, where it is not 1 MB (GICv4 frames are 256 KB a core) */
 	const char *compatible;          /* told apart by this in the device tree's root "compatible" instead (platform_from_fdt) */
 	uint64_t exynos_wdt;             /* Samsung Exynos: the cluster watchdog armed for the run (exynos_wdt_start), 0: none */
@@ -782,8 +963,10 @@ struct platform {
 	uint32_t parked_cores;           /* a bit for each core the boot loader leaves running in a loop of its own: never the kernel's */
 	uint8_t affinity_unreliable;     /* PSCI AFFINITY_INFO says "on" of cores that are off: CPU_ON's answer is what counts */
 	uint64_t payload_home;           /* not 0: the payload is moved here (or a 64 MiB step above) from PAYLOAD_BASE at the start */
+	uint64_t payload_below;          /* not 0: the payload is moved to 64 MiB UEFI gives anywhere below this (AllocateMaxAddress) */
 	struct { uint64_t base, size; const char *what; } keep_out[PLATFORM_KEEP_OUT_MAX];
 	const char *data_part;           /* a port with no darwin: the one partition, by name, ufs_write=1 may write (block_is_data_part) */
+	uint64_t data_first;             /* ... from this block of 4096 on (0: all of it; the S10's: past the system image) */
 	const struct platform *sibling_of; /* not NULL: told apart from this one only by loader_platform= (platform_sibling) */
 };
 
@@ -936,6 +1119,53 @@ static const struct platform platform_star2lte = {
 		{ 0xFF800000, 0x00800000, "fimc_is_lib" },
 	},
 	.sibling_of = &platform_starlte,
+};
+
+/*
+ * Samsung Galaxy S10 (SM-G973F, beyond1lte), Exynos 9820, under the exynos-woa Beyond1Lte UEFI (github.com/wu4nk/exynos-woa,
+ * branch beyond1lte-port). Every value is a VERIFIED one of that port's firmware/Silicon/Exynos9820Pkg/Include/Platform/
+ * Exynos9820.h (live device tree and TWRP root reads on this phone): a GIC-400 (distributor 0x10101000, CPU interface
+ * 0x10102000), PSCI by SMC, the boot framebuffer at 0xCA000000 (1440 x 3040), the PMU at 0x15860000 with INFORM2/3 at
+ * +0x808/+0x80C as on the 9810 but SWRESET at +0x3A00 with the value 2 (Samsung's exynos_reboot on the 9820), the
+ * architected timer at 26 MHz.
+ * Cores: two MPIDR clusters, 6 + 2: cpu@0000-0005 (four Cortex-A55s, then two Cortex-A75s) and cpu@0100-0101 (the two
+ * Exynos M4s). The M4s implement less of ARMv8.2 than the A55/A75 (no LRCPC; notes/beyond1-port.md, Round 4): a kernel
+ * started on an A55 must not run on them, so the defaults (devices/beyond1lte) use cores 1-5 only, core 0 staying the
+ * loader's, which serves the UFS block service (ufs=2) through UEFI's BlockIo.
+ * The UEFI publishes the CP's reservations (modem_if from 0xF0000000) as RAM (its BEYOND0LTE_PUBLISH_CP_RDX: read and
+ * written from EL1 without a fault), so the payload's place, PAYLOAD_BASE, is ordinary memory there; debug_snapshot
+ * (0xFD900000 up to 4 GiB) and secure_camera stay the firmware's.
+ * No cluster watchdog is armed (that UEFI arms none for an interactive run, v0.2.3). Written, not yet run on the phone.
+ */
+static const struct platform platform_beyond1lte = {
+	.name = "beyond1lte", .io_base = 0x10000000, .io_size = 0x10000000,
+	.gic_dist = 0x10101000, .gic_cpu = 0x10102000, .uart = 0,
+	.cores = 8, .core_mpidr = (const uint32_t[]){ 0x000, 0x001, 0x002, 0x003, 0x004, 0x005, 0x100, 0x101 },
+	.small_cores = 0x0f, .timer_hz = 26000000, .fb_base = 0xCA000000,
+	.log_other_cpu = 1, .recovery_pmu = 0x15860000, .pmu_swreset = 0x3A00, .pmu_swreset_value = 2,
+	.affinity_unreliable = 1,
+	/*
+	 * Samsung's pstore on this board (the S10's own device tree, debug-snapshot's log_pstore: 0xEB308000 + 32 KB), split as
+	 * on the S9: the first half ramoops' dmesg record (the kernel's log from its start), the second the pmsg zone (the end
+	 * of the loader's): after the return to TWRP, /sys/fs/pstore, if TWRP's kernel reads it there. The UEFI publishes this
+	 * as RAM (bank2), so it is a keep-out as well.
+	 */
+	.ram_log = 0xEB30C000, .ram_log_size = 0x4000, .ram_dump = 0xEB308000, .ram_dump_size = 0x4000,
+	.keep_out = {
+		{ 0xEB308000, 0x00008000, "log_pstore" },
+		{ 0x80000000, 0x00200000, "sec_debug_magic, kaslr" },
+		{ 0x87000000, 0x00200000, "el2_code (uH)" },
+		{ 0x96000000, 0x02200000, "secure_camera" },
+		{ 0xC0000000, 0x00080000, "seclog_mem" },
+		{ 0xCA000000, 0x01200000, "boot framebuffer" },
+		{ 0xD0000000, 0x09801000, "modem_spare .. s5100_msi" },
+		{ 0xFD900000, 0x02700000, "debug_snapshot .. 4 GiB" },
+	},
+	/*
+	 * The data volume (/private/var kept between runs, ufs_write=1 var_hfs=ufs_hakios_data): the end of hakios (sda46),
+	 * past iOS's system image, from block 622592 (2.375 GiB) -- no partition of Android's or Windows' is ever written.
+	 */
+	.data_part = "hakios", .data_first = 622592,
 };
 
 static const struct platform platform_crownlte = {
@@ -2011,6 +2241,7 @@ static struct loader_battery charger_shared __attribute__((aligned(0x2000))) = {
 	.magic = LOADER_BATTERY_MAGIC,
 	.version = LOADER_BATTERY_VERSION,
 	.size = sizeof(struct loader_battery),
+static int addr_mapped(uint64_t addr);
 	.soc_percent = -1,
 	.voltage_mv = -1,
 	.current_ma = 0,
@@ -2999,9 +3230,9 @@ block_is_data_part(const efi_partition_info *info, const efi_block_io *bio, cons
 	}
 	if (bp->unit != 0) {
 		why = "it is not on the first logical unit";
-	} else if (bp->block_size != 4096 || bp->blocks < BLOCK_DATA_MIN ||
+	} else if (bp->block_size != 4096 || bp->blocks < PLAT->data_first + (PLAT->data_first != 0 ? 131072 : BLOCK_DATA_MIN) ||
 	    info->end_lba - info->start_lba + 1 != bp->blocks) {
-		why = "it is not at least 1 GiB in blocks of 4096, whole";
+		why = "it is not at least 1 GiB (512 MiB past data_first) in blocks of 4096, whole";
 	} else if (bio->media->read_only) {
 		why = "UEFI gives it out read only";
 	}
@@ -3009,8 +3240,8 @@ block_is_data_part(const efi_partition_info *info, const efi_block_io *bio, cons
 		print("ufs: %s: no write will be served: %s\n", name, why);
 		return 0;
 	}
-	print("ufs: %s (LBA %d..%d of unit 0): the data volume, all of its blocks may be written this run\n", name,
-	    info->start_lba, info->end_lba);
+	print("ufs: %s (LBA %d..%d of unit 0): the data volume, its blocks from %d on may be written this run\n", name,
+	    info->start_lba, info->end_lba, (int)PLAT->data_first);
 	return 1;
 }
 
@@ -3090,7 +3321,7 @@ block_start(void)
 		if (block_write_requested &&
 		    (PLAT->data_part != NULL ? block_is_data_part(info, bio, bp) : block_is_darwin(info, bio, bp))) {
 			block_write_part = (int)block_shared.parts;
-			block_write_first = PLAT->data_part != NULL ? 0 : BLOCK_WRITE_FIRST;
+			block_write_first = PLAT->data_part != NULL ? PLAT->data_first : BLOCK_WRITE_FIRST;
 		}
 		block_bios[block_shared.parts++] = bio;
 		if (block_probe_requested && bp->name[0] == 'd' && bp->name[1] == 'a' && bp->name[2] == 'r' &&
@@ -3417,6 +3648,119 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 	return status;
 }
 
+#define FILE_LOG_SECONDS        10
+#define FILE_LOG_EVERY          10
+
+/*
+ * The log as it is now -- the loader's, then the running kernel's in order -- into the pstore RAM only (no UEFI call):
+ * pmsg-ramoops-0 gets the loader's head and the tail of it all, dmesg-ramoops-0 the kernel's log from its start.
+ */
+static void
+live_log_to_ram(const struct kernel_live *live, uint64_t slide, uint64_t seconds)
+{
+	uint32_t len;
+
+	if (live == NULL) {
+		compose_logs(NULL, 0);
+		write_ram_log();
+		return;
+	}
+	/* the kernel writes its log with its own caches: look at memory */
+	flush_dcache(live->log_len + slide, live->log_len + slide + 8);
+	flush_dcache(live->log_ring_at + slide, live->log_ring_at + slide + 8);
+	flush_dcache(live->log_wrapped + slide, live->log_wrapped + slide + 8);
+	len = *(volatile uint32_t *)(live->log_len + slide);
+	if (len > live->log_head + live->log_ring) {
+		len = (uint32_t)(live->log_head + live->log_ring);
+	}
+	flush_dcache(live->log + slide, live->log + slide + live->log_head + live->log_ring);
+	compose_live_log(live, slide);
+	write_ram_log();
+	write_ram_dump((const char *)(uintptr_t)(live->log + slide), len < live->log_head || live->log_head == 0 ? len :
+	    live->log_head);
+	(void)seconds;
+}
+
+/*
+ * The mailbox of a core the firmware has parked (ACPI Multiprocessor Parking Protocol), from the MADT it published:
+ * the GICC entry whose MPIDR is this one, with a parking protocol version and a ParkedAddress. Only a mailbox that
+ * translates, whose core has left its alive mark (the exynos-woa stub's 0x5A5ABEEF at +0xFE0) and that nobody has
+ * released yet (JumpAddress 0) is returned; 0 otherwise, and the caller uses PSCI as before.
+ */
+#define PARK_MB_MARK   0xFE0
+#define PARK_MB_MPIDR  0xFF0
+
+static uint64_t
+rd_le(const uint8_t *p, int n)
+{
+	uint64_t v = 0;
+
+	for (int i = n - 1; i >= 0; i--) {
+		v = v << 8 | p[i];
+	}
+	return v;
+}
+
+static uint64_t
+parked_mailbox(uint64_t mpidr)
+{
+	static const efi_guid acpi20 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
+
+	for (uint64_t i = 0; ST->tables != NULL && i < ST->nr_tables && i < 64; i++) {
+		const uint8_t *rsdp = ST->tables[i].table, *xsdt;
+		uint64_t xlen;
+
+		if (!guid_eq(&ST->tables[i].guid, &acpi20) || rsdp == NULL || !addr_mapped((uint64_t)(uintptr_t)rsdp) ||
+		    rd_le(rsdp, 8) != 0x2052545020445352ULL /* "RSD PTR " */ || rsdp[15] < 2) {
+			continue;
+		}
+		xsdt = (const uint8_t *)(uintptr_t)rd_le(rsdp + 24, 8);
+		if (xsdt == NULL || !addr_mapped((uint64_t)(uintptr_t)xsdt) || rd_le(xsdt, 4) != 0x54445358 /* "XSDT" */) {
+			continue;
+		}
+		xlen = rd_le(xsdt + 4, 4);
+		for (uint64_t e = 36; e + 8 <= xlen && e < 36 + 8 * 64; e += 8) {
+			const uint8_t *madt = (const uint8_t *)(uintptr_t)rd_le(xsdt + e, 8);
+			uint64_t mlen;
+
+			if (madt == NULL || !addr_mapped((uint64_t)(uintptr_t)madt) || rd_le(madt, 4) != 0x43495041 /* "APIC" */) {
+				continue;
+			}
+			mlen = rd_le(madt + 4, 4);
+			for (uint64_t o = 44; o + 2 <= mlen && mlen < 0x10000;) {
+				const uint8_t *s = madt + o;
+				uint64_t mb;
+
+				if (s[1] < 2) {
+					break;
+				}
+				/* GICC (type 0x0B): +12 flags, +16 parking protocol version, +24 ParkedAddress, +68 MPIDR */
+				if (s[0] == 0x0B && s[1] >= 76 && (rd_le(s + 68, 8) & 0xFF00FFFFFFULL) == mpidr &&
+				    (rd_le(s + 12, 4) & 1) != 0 && rd_le(s + 16, 4) != 0 && (mb = rd_le(s + 24, 8)) != 0) {
+					if (!addr_mapped(mb) || !addr_mapped(mb + PARK_MB_MARK)) {
+						print("core %x: parked at %x, which is not mapped here\n", mpidr, mb);
+						return 0;
+					}
+					/* that core writes with its MMU off, straight to memory: drop any older copy cached here */
+					__asm__ volatile ("dc civac, %0\n dc civac, %1\n dc civac, %2\n dsb sy" ::
+					    "r"(mb), "r"(mb + PARK_MB_MARK), "r"(mb + PARK_MB_MPIDR) : "memory");
+					if (*(volatile uint32_t *)(uintptr_t)(mb + PARK_MB_MARK) != 0x5A5ABEEFu) {
+						print("core %x: parked at %x without its alive mark\n", mpidr, mb);
+						return 0;
+					}
+					if (*(volatile uint64_t *)(uintptr_t)(mb + 8) != 0) {
+						print("core %x: mailbox %x already released\n", mpidr, mb);
+						return 0;
+					}
+					return mb;
+				}
+				o += s[1];
+			}
+		}
+	}
+	return 0;
+}
+
 /*
  * The mailbox of a core the firmware has parked (ACPI Multiprocessor Parking Protocol), from the MADT it published:
  * the GICC entry whose MPIDR is this one, with a parking protocol version and a ParkedAddress. Only a mailbox that
@@ -3510,8 +3854,20 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
     uint64_t budget)
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t ram_noted = 0, pram_next = 0;
 	int64_t status;
 	int arrived = 0, watching_only = 0;
+	uint64_t next_file_log = FILE_LOG_SECONDS;
+	/*
+	 * This core asleep between its looks while the kernel's own UFS driver has the controller (ufs=3, its list in):
+	 * no storage request can come then (block_poll refuses them), and the looks below kept an A55 at its full clock
+	 * the whole run (the S10: 1950 MHz, in the LITTLE cluster whose heat steps every core down). WFE, woken by the
+	 * generic timer's event stream (CNTKCTL_EL1 EVNTEN, bit 12 of the count: every 315 us at 26 MHz), proven to wake
+	 * before it is relied on; the kernel taking its list out (the fallback) brings the busy looks back.
+	 */
+	int wfe_state = 0;                      /* 0 not tried, 1 proven, -1 not to be used */
+	uint64_t cntkctl = 0, native_looked = 0;
+	int native_in = 0;
 
 	running_live = live;
 	run_active = 1;
@@ -3549,10 +3905,64 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 
 	started = last_pet = last_battery = last_beat_at = READ_SYSREG(CNTVCT_EL0);
 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
-	if (PLAT->log_other_cpu) {
+	if (PLAT->log_other_cpu && mailbox == 0) {
 		flush_log();
 	}
 	while (status == 0) {
+		/*
+		 * A released parked core (the Galaxy S10): once its kernel runs, a write through UEFI's file system has been
+		 * seen never to come back (nothing after the release reached \EFI\hakios\loader.log, while the kernel's
+		 * log was on the screen). So the kernel's log goes into the pstore RAM every second, which needs nothing of
+		 * UEFI, and to the ESP at FILE_LOG_SECONDS, then every FILE_LOG_EVERY seconds (the S10's 2026-11-26 runs: that
+		 * write comes back while the kernel runs); should one hang, the RAM copy is already there.
+		 */
+		/* (the S10: into the reserved RAM four times a second, which a reset leaves; pram_log_write) */
+		if (mailbox != 0 && arrived && pram_log_on && READ_SYSREG(CNTVCT_EL0) >= pram_next) {
+			pram_next = READ_SYSREG(CNTVCT_EL0) + READ_SYSREG(CNTFRQ_EL0) / 4;
+			live_log_to_ram(live, slide, seconds_since(started));
+		}
+		if (mailbox != 0 && seconds_since(started) >= ram_noted + 1) {
+			ram_noted = seconds_since(started);
+			if (arrived) {
+				live_log_to_ram(live, slide, ram_noted);
+			} else {
+				compose_logs(NULL, 0);
+				write_ram_log();
+			}
+			flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+			    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
+			if (seconds_since(started) >= next_file_log && block_shared.kernel_native.list_in != 0) {
+				/*
+				 * (ufs=3) the kernel's own driver has the controller: UEFI's file system may not write through it.
+				 * The RAM copy above goes on every second; the ESP gets the log when the kernel gives it back.
+				 */
+				next_file_log = seconds_since(started) + FILE_LOG_EVERY;
+				print("%d s: the log not written to the ESP: the kernel's own UFS driver has the controller\n",
+				    ram_noted);
+			} else if (seconds_since(started) >= next_file_log) {
+				next_file_log = seconds_since(started) + FILE_LOG_EVERY;
+				print("%d s: writing the log to the ESP (\\EFI\\hakios\\loader.log)\n", ram_noted);
+				uint64_t esp_t0 = READ_SYSREG(CNTVCT_EL0);
+				live_log_to_ram(live, slide, ram_noted);
+				if (watching_only) {
+					/* UEFI's file system and storage want this core's interrupts back, for the write only */
+					if (loader_gic_sysregs) {
+						__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
+					}
+					__asm__ volatile ("msr daif, %0" : : "r" (daif));
+				}
+				write_file_log();
+				if (watching_only) {
+					__asm__ volatile ("msr daifset, #0xf");
+					if (loader_gic_sysregs) {
+						__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+					}
+				}
+				print("%d s: the ESP write came back after %d ms (no storage reads served meanwhile)\n", seconds_since(started),
+				    (READ_SYSREG(CNTVCT_EL0) - esp_t0) * 1000 / READ_SYSREG(CNTFRQ_EL0));
+				live_log_to_ram(live, slide, ram_noted);
+			}
+		}
 		/*
 		 * The first seconds are the ones in which a new arrangement goes wrong, and a machine
 		 * that resets takes this loader's memory with it: where there is storage for the log,
@@ -3567,7 +3977,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 				} else {
 					note_kernel_progress(live, slide, noted);
 				}
-				flush_log();
+				if (mailbox == 0) {
+					flush_log();
+				}
 			}
 		}
 		/*
@@ -3576,6 +3988,28 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		 */
 		if (!watching_only && seconds_since(started) >= NOTE_SECONDS) {
 			watching_only = 1;
+			/* the event stream proven while this core still takes interrupts: should it not run, UEFI's timer wakes */
+			if (wfe_state == 0) {
+				uint64_t worst = 0, hz = READ_SYSREG(CNTFRQ_EL0);
+
+				cntkctl = READ_SYSREG(CNTKCTL_EL1);
+				__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" ((cntkctl & ~0xfcULL) | (1ULL << 2) | (12ULL << 4)));
+				__asm__ volatile ("sevl\nwfe");        /* (the event register cleared) */
+				for (int k = 0; k < 16; k++) {
+					uint64_t t0 = READ_SYSREG(CNTVCT_EL0), took;
+
+					__asm__ volatile ("wfe" ::: "memory");
+					took = READ_SYSREG(CNTVCT_EL0) - t0;
+					worst = took > worst ? took : worst;
+				}
+				wfe_state = worst < hz / 1000 ? 1 : -1;  /* (each under 1 ms: the stream's 315 us, not a timer's tick) */
+				if (wfe_state < 0) {
+					__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" (cntkctl));
+				}
+				print("%d s: this core's sleep between looks (WFE on the timer's event stream): %s, the longest of 16 "
+				    "%d us\n", seconds_since(started), wfe_state > 0 ? "used while the kernel's own UFS driver has the "
+				    "controller" : "NOT USED", worst * 1000000 / (hz != 0 ? hz : 1));
+			}
 			daif = READ_SYSREG(DAIF);
 			__asm__ volatile ("msr daifset, #0xf");
 			if (loader_gic_sysregs) {
@@ -3628,7 +4062,19 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			block_poll();
 		}
 		usb_poll_command();
-		if (block_enabled) {
+		/* (whether the kernel's own UFS driver has the controller: looked at every 10 ms) */
+		if (wfe_state > 0 && block_enabled && READ_SYSREG(CNTVCT_EL0) - native_looked >= READ_SYSREG(CNTFRQ_EL0) / 100) {
+			native_looked = READ_SYSREG(CNTVCT_EL0);
+			flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+			    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
+			native_in = block_shared.kernel_native.list_in != 0;
+		}
+		if (wfe_state > 0 && block_enabled && native_in) {
+			/* nothing to serve: asleep about a millisecond (three of the event stream's wakes, or sooner) */
+			for (int k = 0; k < 3; k++) {
+				__asm__ volatile ("wfe" ::: "memory");
+			}
+		} else if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
 			 * request waited 60-75 us on average before this core noticed it, more than a
@@ -3646,6 +4092,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	}
 	running_live = NULL;
 	run_active = 0;
+	if (wfe_state > 0) {
+		__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" (cntkctl));     /* (the event stream off again) */
+	}
 
 	if (watching_only) {
 		if (loader_gic_sysregs) {
@@ -4477,9 +4926,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* "cpus=N" or "cpumask=M" there too: the kernel may have more cores than the one it starts on */
 	int more_cores = 0, battery_requested = 0, ufs_requested = 0;
 	/* "torch=N" (not 0) there too: the phone's flashlight is the kernel's (drivers/camera/hakios.torch.c) */
-	int torch_requested = 0;
+	int torch_requested = 0, torch_off_s10 = 0, baseband_off_s10 = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (drivers/camera/hakios.camera.c) */
 	int camera_requested = 0;
+	int radio_dma_wanted = 0;       /* brcmfmac= without wifi_dma_at=: memory below 4 GB for the radio, below */
+	uint64_t radio_dma_at = 0;
+	int dpu_mem_wanted = 0;          /* fb_dpp=1 or fb_flip=1 without dpu_mem_at=: the display's memory below 4 GB, below */
+	uint64_t dpu_mem_at = 0;
+	uint64_t calliope[8] = { 0 };     /* the Galaxy S10's ABOX DSP: its memory and firmware (/chosen hakios-calliope), below */
+	uint64_t audio_dma_at = 0;       /* the Galaxy S10's speakers: their ring below 4 GB (/chosen hakios-audio-dma), below */
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -4494,6 +4949,36 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	block_probe_requested = 0;
 	block_enabled = 0;
+	/*
+	 * (off: the user wants no log kept in RAM -- a cold reset, the keys, loses it anyway. The kernel's log is kept on
+	 * the flash from inside the run instead, userland/src/klogd.c, read from TWRP with install-twrp.sh klog.)
+	 */
+	pram_log_on = 0;
+	pram_log_save();
+	/* the last ufs=3 run did not come back (nufs_marker): this one through UEFI's driver, ufs=2 */
+	for (char *c = (char *)(uintptr_t)pi.cmdline; *c; c++) {
+		if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "ufs=3") && (c[5] == 0 || c[5] == ' ')) {
+			if (1) {
+				/*
+				 * (no fallback by marker any more: it took the user's own resets for failures, and the RAM that told
+				 * them apart is not used. A run whose own driver fails goes on through this service, or ends and
+				 * comes back here; nothing is left in the way of the next one.)
+				 */
+				(void)nufs_marker(2);
+			} else if (nufs_marker(0) && pram_last_nufs_ok) {
+				print("ufs: \\EFI\\hakios\\nufs.try is there, but the last run's log says the kernel's own UFS "
+				    "driver worked (it was ended some other way): ufs=3 again\n");
+			} else if (nufs_marker(0)) {
+				nufs_marker(2);
+				c[4] = '2';
+				print("ufs: \\EFI\\hakios\\nufs.try is there: the last ufs=3 run never came back; this run is ufs=2 "
+				    "(the next one tries ufs=3 again)\n");
+			} else {
+				nufs_marker(1);
+			}
+			break;
+		}
+	}
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			int want = c[8] - '0';
@@ -4511,8 +4996,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
+		torch_off_s10 |= starts_with(c, "s10_torch=0") && (c == pi.cmdline || c[-1] == ' ');
+		baseband_off_s10 |= (starts_with(c, "s10_cp=0") || starts_with(c, "s10_baseband=0")) && (c == pi.cmdline || c[-1] == ' ');
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
+		if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "brcmfmac=") && c[9] >= '1' && c[9] <= '9' && radio_dma_wanted == 0) {
+			radio_dma_wanted = 1;
+		}
+		if ((c == pi.cmdline || c[-1] == ' ') && (starts_with(c, "fb_dpp=1") || starts_with(c, "fb_flip=1")) && dpu_mem_wanted == 0) {
+			dpu_mem_wanted = 1;
+		}
+		if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "dpu_mem_at=")) {
+			dpu_mem_wanted = -1;            /* given: that one */
+		}
+		if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "wifi_dma_at=")) {
+			radio_dma_wanted = -1;          /* given: that one */
+		}
 		/*
 		 * ufs=3: served as ufs=2. The kernel reads its references through this service, then its own driver takes
 		 * the controller (drivers/storage/hakios.ufs.c, ufs_nufs_start); while the page says its list is in, nothing
@@ -4552,6 +5051,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (ufs_requested >= 2) {
 		block_start();
+	}
+	/* (after block_start(), which clears the page) */
+	/*
+	 * A platform whose controller's own mode needs memory below 4 GB that XNU does not manage (the Galaxy S10: all
+	 * of XNU's RAM is above 4 GB, and the Exynos 9820's UFS DMA takes 32-bit addresses): 4 MB of it, offered in the
+	 * page as native.area_pa with no controller named (hc_pa 0: ufs_native= is still refused). The kernel's
+	 * descriptors and 256 KB slot buffers go there (drivers/storage/hakios.ufshc.c, exynos9820).
+	 */
+	if (ufs_requested == 3 && HC_PA == 0 && block_shared.native.area_pa == 0) {
+		uint64_t at = 0xFFFFFFFFULL;
+
+		if (!EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, 0 /* EfiReservedMemoryType */, (4ULL << 20) >> 12, &at))) {
+			block_shared.native.area_pa = at;
+			block_shared.native.area_size = 4u << 20;
+			clean_dcache((uint64_t)(uintptr_t)&block_shared.native,
+			    (uint64_t)(uintptr_t)&block_shared.native + sizeof(block_shared.native));
+			print("ufs: ufs=3: 4 MB at %x, below 4 GB, for the kernel's own driver\n", at);
+		} else {
+			print("ufs: ufs=3: no 4 MB below 4 GB for the kernel's own driver: it stays with this service\n");
+		}
 	}
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		kernel_mpidr = this_mpidr;
@@ -4668,6 +5187,112 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}
+	/*
+	 * The radio's memory below 4 GB (wifi_dma_at=, drivers/wifi/hakios.lx.c). On the Galaxy S10 all of XNU's RAM is above
+	 * 4 GB (0x88c000000 on), and the BCM4375 there took every receive buffer posted to it at such addresses and filled
+	 * none: its control path reaches 64-bit addresses, its frames did not. 48 MB the firmware hands out nowhere else
+	 * (EfiReservedMemoryType), and never XNU's (whose RAM is above it).
+	 */
+	if (radio_dma_wanted > 0) {
+		uint64_t at = 0xFFFFFFFFULL;
+
+		if (!EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, 0 /* EfiReservedMemoryType */, (48ULL << 20) >> 12, &at))) {
+			radio_dma_at = at;
+			print("the radio's memory: 48 MB at %x, below 4 GB (wifi_dma_at=)\n", radio_dma_at);
+		} else {
+			print("no 48 MB below 4 GB for the radio: its memory will be the kernel's, above 4 GB\n");
+		}
+	}
+	/*
+	 * The display controller's memory below 4 GB (dpu_mem_at=, drivers/gpu/hakios.exynos_dpu.c): its DMA takes 32-bit
+	 * addresses and none of XNU's RAM is there on the Galaxy S10. 72 MB, 64 KB aligned: fb_dpp's three buffers of the
+	 * display's size, then fb_zc's three slots for the window server's surfaces (12 MB each).
+	 */
+	if (dpu_mem_wanted > 0) {
+		uint64_t at = 0xFFFFFFFFULL;
+
+		if (!EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, 0 /* EfiReservedMemoryType */, ((72ULL << 20) + 0x10000) >> 12,
+		    &at))) {
+			dpu_mem_at = (at + 0xFFFFULL) & ~0xFFFFULL;
+			print("the display's memory: 72 MB at %x, below 4 GB (dpu_mem_at=)\n", dpu_mem_at);
+		} else {
+			print("no 72 MB below 4 GB for the display: its scaler is not used\n");
+		}
+	}
+	/*
+	 * The speakers' ring below 4 GB on the Galaxy S10 (drivers/audio/hakios.exynos9820_audio.c): ABOX's RDMA0 takes 32-bit
+	 * addresses and none of XNU's RAM is there. 512 KB, always on that phone (its boot-args have no room for one more
+	 * address): the speakers' ring in the first 256 KB, the microphones' (WDMA1) in the rest; told to the kernel in the
+	 * device tree, /chosen's hakios-audio-dma = { address, bytes }.
+	 */
+	if (str_eq(PLAT->name, "beyond1lte")) {
+		uint64_t at = 0xFFFFFFFFULL;
+
+		if (!EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, 0 /* EfiReservedMemoryType */, (512ULL << 10) >> 12, &at))) {
+			audio_dma_at = at;
+			print("the speakers' and microphones' memory: 512 KB at %x, below 4 GB (/chosen hakios-audio-dma)\n", audio_dma_at);
+		} else {
+			print("no 512 KB below 4 GB for the speakers: they stay silent\n");
+		}
+		/*
+		 * ABOX's DSP, Calliope (b1v148: the call's voice runs on it, between the modem and the codec): its DRAM, 28 MB
+		 * (the kernel's IOVA 0x80000000 through ABOX's SysMMU), with calliope_dram.bin at 0 and calliope_dram_2.bin at
+		 * 0x280000 (core 1); an image of its SRAM (0x59000: calliope_sram.bin at 0, calliope_sram_2.bin at 0x32000) for
+		 * the kernel to copy to 0x18D00000; 8 MB private (IOVA 0xE0000000); the SysMMU's first-level table (16 KB). All
+		 * 1 MB aligned below 4 GB, for 1 MB sections. /chosen hakios-calliope = { dram, its bytes, sram image, its bytes,
+		 * private, its bytes, table, the DRAM firmware's bytes }.
+		 */
+		uint64_t want = (28ULL + 8 + 1 + 1) << 20, base = 0xFFFFFFFFULL;
+
+		if (!EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, 0 /* EfiReservedMemoryType */, (want + (1ULL << 20)) >> 12, &base))) {
+			uint64_t a = (base + 0xFFFFFULL) & ~0xFFFFFULL, n0, n1, s0, s1;
+
+			memset((void *)(uintptr_t)a, 0, (size_t)want);
+			n0 = read_esp_file(u"\\EFI\\hakios\\calliope_dram.bin", a, 0x280000ULL);
+			n1 = read_esp_file(u"\\EFI\\hakios\\calliope_dram_2.bin", a + 0x280000ULL, (28ULL << 20) - 0x280000ULL);
+			s0 = read_esp_file(u"\\EFI\\hakios\\calliope_sram.bin", a + (36ULL << 20), 0x32000ULL);
+			s1 = read_esp_file(u"\\EFI\\hakios\\calliope_sram_2.bin", a + (36ULL << 20) + 0x32000ULL, 0x59000ULL - 0x32000ULL);
+			print("Calliope: DRAM fw %d + %d bytes, SRAM fw %d + %d bytes, memory at %x\n", n0, n1, s0, s1, a);
+			flush_dcache(a, a + want);     /* the DSP and the kernel's uncached mappings read it from memory */
+			if (n0 != 0 && s0 != 0) {
+				calliope[0] = a;
+				calliope[1] = 28ULL << 20;
+				calliope[2] = a + (36ULL << 20);
+				calliope[3] = 0x59000ULL;
+				calliope[4] = a + (28ULL << 20);
+				calliope[5] = 8ULL << 20;
+				calliope[6] = a + (37ULL << 20);
+				calliope[7] = n1 != 0 ? 0x280000ULL + n1 : n0;
+			} else {
+				BS->free_pages(base, (want + (1ULL << 20)) >> 12);
+				print("Calliope: no firmware beside the loader: the DSP stays off (no voice in calls)\n");
+			}
+		}
+	}
+	if (dpu_mem_at != 0) {
+		static const char prefix[] = "dpu_mem_at=0x";
+		static const char hex[] = "0123456789abcdef";
+
+		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
+			ba->commandLine[n++] = hex[(dpu_mem_at >> shift) & 0xf];
+		}
+		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+	}
+	if (radio_dma_at != 0) {
+		static const char prefix[] = "wifi_dma_at=0x";
+		static const char hex[] = "0123456789abcdef";
+
+		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
+			ba->commandLine[n++] = hex[(radio_dma_at >> shift) & 0xf];
+		}
+		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+	}
 	if (battery_requested) {
 		static const char prefix[] = "battery_shared_pa=0x";
 		static const char hex[] = "0123456789abcdef";
@@ -4753,6 +5378,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "display-rotation", 0);
 	/* how the kernel is to ask the firmware for more cores (PSCI) */
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
+	if (audio_dma_at != 0) {
+		uint64_t audio_dma[2] = { audio_dma_at, 512ULL << 10 };
+
+		dt_prop(&w, "hakios-audio-dma", audio_dma, sizeof(audio_dma));
+	}
+	if (calliope[0] != 0) {
+		dt_prop(&w, "hakios-calliope", calliope, sizeof(calliope));
+	}
 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
 	uint64_t epoch = firmware_epoch();
 	if (epoch != 0) {
@@ -4823,6 +5456,19 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "kern.vm_compressor", 2);
 	dt_end(&w);
 
+	/*
+	 * The Galaxy S10's modem (the kernel's drivers/modem/hakios.shannon.c, CoreTelephony's answers from userland's
+	 * hakios-ccd): MobileGestalt says the phone has a baseband -- and so telephony, cellular data, the Settings'
+	 * Cellular pane, the Phone app's IMEI -- only where IODeviceTree:/baseband is (libMobileGestalt's own path).
+	 * Without it Darwin takes the phone for one with no modem at all. s10_cp=0 or s10_baseband=0 leaves it out.
+	 */
+	if (str_eq(PLAT->name, "beyond1lte") && !baseband_off_s10) {
+		dt_begin(&w, "baseband");
+		dt_prop_str(&w, "compatible", "baseband,shannon");
+		dt_prop_str(&w, "device_type", "baseband");
+		dt_end(&w);
+	}
+
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
 	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data);
@@ -4840,6 +5486,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
 	 * MobileGestalt's video-camera). The rest of the iPhone's camera is not here, nor said to be.
 	 */
+	/* the Galaxy S10's flashlight is on without torch=N (its kernel driver's default there; s10_torch=0 leaves it off) */
+	if (str_eq(PLAT->name, "beyond1lte") && !torch_off_s10) {
+		torch_requested = 1;
+	}
 	if (torch_requested || camera_requested) {
 		dt_begin(&w, "camera");
 		if (torch_requested) {
@@ -4872,7 +5522,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * 6, 5, 4, then the small ones 3, 2, 1). Only cores that are off are listed: the one
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
-	uint64_t cpu_mpidr[8] = { kernel_mpidr };
+	uint64_t cpu_mpidr[8] = { kernel_mpidr }, cpu_park[8] = { 0 };
 	int cpu_count = 1, boot_core = core_number(plat, kernel_mpidr);
 
 	if (boot_core < 0) {
@@ -4904,6 +5554,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 					print("core %x is the boot loader's (parked): not the kernel's\n", mpidr);
 					continue;
 				}
+				/*
+				 * A core the firmware has parked (the exynos-woa UEFI on the Galaxy S10: the ACPI parking protocol,
+				 * a polling stub that PSCI knows nothing of, AFFINITY_INFO says -1): the kernel's too, released by
+				 * writing its entry to that mailbox (device tree "park-mailbox"; patch 1513) instead of CPU_ON.
+				 */
+				if (cpu_count < 8 && (cpu_park[cpu_count] = parked_mailbox(mpidr)) != 0) {
+					print("core %x is parked by the firmware (mailbox %x): the kernel releases it through that\n", mpidr,
+					    cpu_park[cpu_count]);
+					cpu_mpidr[cpu_count++] = mpidr;
+					continue;
+				}
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
 				if (state == 1 || state == PSCI_NOT_SUPPORTED || (state == 0 && plat->affinity_unreliable)) {
 					cpu_mpidr[cpu_count++] = mpidr;
@@ -4928,6 +5589,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_str(&w, "state", i == 0 ? "running" : "waiting");
 		dt_prop_u32(&w, "reg", (uint32_t)cpu_mpidr[i]);
 		dt_prop_u32(&w, "cpu-id", (uint32_t)i);
+		if (cpu_park[i] != 0) {
+			dt_prop_u64(&w, "park-mailbox", cpu_park[i]);
+		}
 		dt_prop_u64(&w, "timebase-frequency", cntfrq);
 		dt_prop_u64(&w, "fixed-frequency", cntfrq);
 		dt_prop_u64(&w, "clock-frequency", 1800000000ULL);
@@ -4997,6 +5661,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}
+	pram_log_state(1);              /* (a run is on: its log in the reserved RAM, pram_log_save at the next start) */
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
 	screen_quiet_before_run = screen_quiet;
@@ -5078,12 +5743,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	screen_quiet = screen_quiet_before_run;
 	wdt_set_ms(WDT_BITE_MS);
 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
+	pram_log_state(2);
+	pram_log_returned = 1;
 	if (block_enabled) {
 		flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
 		    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
 		if (block_shared.kernel_native.list_in != 0) {
 			/* (ufs=3) the kernel did not say UEFI's list is back: the storage is not used again until a restart */
 			print("ufs: the kernel left word that its own transfer list is in: the block service stays refused\n");
+			/*
+			 * and nothing goes through UEFI's file system either: its driver hung on the controller the kernel's
+			 * own driver left (b1v060-62: the ESP write never came back, the watchdog reset the phone). The log
+			 * stays in the reserved RAM (state 2), for lastrun.log at the next start.
+			 */
+			file_log_failed = 1;
+		} else if (ufs_requested == 3 && nufs_marker(2)) {
+			print("ufs: ufs=3: the kernel gave the storage back: \\EFI\\hakios\\nufs.try removed\n");
 		}
 	}
 	if (hc_known) {
@@ -5098,7 +5773,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
 	for (int i = 1; i < cpu_count; i++) {
-		int64_t state = psci_call(PSCI_AFFINITY_INFO, cpu_mpidr[i], 0, 0);
+		int64_t state = cpu_park[i] != 0 ? 1 : psci_call(PSCI_AFFINITY_INFO, cpu_mpidr[i], 0, 0);
 
 		if (state != 1 && state != PSCI_NOT_SUPPORTED) {
 			print("THE KERNEL LEFT CORE %x RUNNING (the firmware says %d): restart before running another\n", cpu_mpidr[i],
@@ -5771,6 +6446,50 @@ find_landed_payload(void)
 static uint64_t volume_payload_bytes;           /* 0: nothing was read; else the payload's size */
 static const char *volume_payload_note;         /* why not, if it was looked for */
 
+/*
+ * A file beside the loader (\EFI\hakios\<name>), read to `to`, at most `max` bytes: its size, or 0 (b1v148: the Galaxy
+ * S10's Calliope firmware, which install-twrp.sh copies there from Android's vendor partition).
+ */
+static uint64_t
+read_esp_file(const char16 *path, uint64_t to, uint64_t max)
+{
+	static const efi_guid image_guid = EFI_LOADED_IMAGE_GUID, fs_guid = EFI_SIMPLE_FILE_SYSTEM_GUID,
+	    info_guid = EFI_FILE_INFO_GUID;
+	efi_loaded_image *image = NULL;
+	efi_simple_fs *fs = NULL;
+	efi_file *root = NULL, *file = NULL;
+	uint8_t info[512] __attribute__((aligned(8)));
+	uint64_t info_size = sizeof(info), size = 0, done = 0;
+
+	if (EFI_ERROR(BS->handle_protocol(IMAGE, &image_guid, (void **)&image)) || image == NULL || image->device == NULL ||
+	    EFI_ERROR(BS->handle_protocol(image->device, &fs_guid, (void **)&fs)) || fs == NULL ||
+	    EFI_ERROR(fs->open_volume(fs, &root)) || root == NULL) {
+		return 0;
+	}
+	if (EFI_ERROR(root->open(root, &file, path, EFI_FILE_MODE_READ, 0)) || file == NULL) {
+		root->close(root);
+		return 0;
+	}
+	if (!EFI_ERROR(file->get_info(file, &info_guid, &info_size, info))) {
+		size = *(uint64_t *)(info + EFI_FILE_INFO_FILE_SIZE_OFFSET);
+	}
+	if (size == 0 || size > max) {
+		size = 0;
+	}
+	while (done < size) {
+		uint64_t chunk = size - done < 0x100000ULL ? size - done : 0x100000ULL;
+
+		if (EFI_ERROR(file->read(file, &chunk, (void *)(uintptr_t)(to + done))) || chunk == 0) {
+			size = 0;
+			break;
+		}
+		done += chunk;
+	}
+	file->close(file);
+	root->close(root);
+	return size;
+}
+
 static int
 load_payload_from_volume(void)
 {
@@ -5914,9 +6633,21 @@ payload_move(void)
 		}
 	}
 
-	if (PLAT->payload_home != 0 && ph->magic == PAYLOAD_MAGIC) {
+	if ((PLAT->payload_home != 0 || PLAT->payload_below != 0) && ph->magic == PAYLOAD_MAGIC) {
 		bytes = (sizeof(*ph) + payload_walk_size(ph->size) + 15) & ~15ULL;
-		for (int i = 0; i < 4 && home == 0; i++) {
+		if (PLAT->payload_below != 0) {
+			uint64_t at = PLAT->payload_below - 1;
+
+			if (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, PAYLOAD_MAX_SIZE >> 12, &at))) {
+				print("payload: no 64 MiB free below %x\n", PLAT->payload_below);
+			} else if (!addr_mapped(at) || !addr_mapped(at + PAYLOAD_MAX_SIZE / 2) || !addr_mapped(at + PAYLOAD_MAX_SIZE - 4096)) {
+				print("payload: %x..%x from UEFI is not mapped: not used\n", at, at + PAYLOAD_MAX_SIZE - 1);
+				BS->free_pages(at, PAYLOAD_MAX_SIZE >> 12);
+			} else {
+				home = at;
+			}
+		}
+		for (int i = 0; PLAT->payload_home != 0 && i < 4 && home == 0; i++) {
 			uint64_t at = PLAT->payload_home + (uint64_t)i * PAYLOAD_MAX_SIZE;
 
 			if (!EFI_ERROR(BS->allocate_pages(AllocateAddress, EfiLoaderData, PAYLOAD_MAX_SIZE >> 12, &at))) {
@@ -5927,7 +6658,7 @@ payload_move(void)
 		}
 		if (home == 0) {
 			print("payload: NOT moved (no 64 MiB free from %x): it stays at %x, in memory the platform keeps out\n",
-			    PLAT->payload_home, PAYLOAD_BASE);
+			    PLAT->payload_home != 0 ? PLAT->payload_home : PLAT->payload_below, PAYLOAD_BASE);
 		} else {
 			memcpy((void *)(uintptr_t)home, (const void *)(uintptr_t)PAYLOAD_BASE, bytes);
 			if (memcmp((const void *)(uintptr_t)home, (const void *)(uintptr_t)PAYLOAD_BASE, bytes) != 0) {
@@ -5943,7 +6674,7 @@ payload_move(void)
 				    home, bytes, home, home + PAYLOAD_MAX_SIZE - 1, PANIC_LOG_BASE);
 			}
 		}
-	} else if (PLAT->payload_home != 0) {
+	} else if (PLAT->payload_home != 0 || PLAT->payload_below != 0) {
 		print("payload: none at %x to move (magic %x)\n", PAYLOAD_BASE, (uint64_t)ph->magic);
 	}
 }
@@ -6111,4 +6842,6 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	reboot();
 	return 0;
-}
+}static uint64_t read_esp_file(const char16 *path, uint64_t to, uint64_t max);
+
+

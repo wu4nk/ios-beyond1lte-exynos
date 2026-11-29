@@ -1,6 +1,6 @@
 # AirDrop on the Galaxy S10 (beyond1lte): research notes
 
-Status: research only, nothing implemented (2026-11-29). Parked behind VoLTE and mobile data.
+Status: step 0 done on the device, 2026-11-29 (run v189z): the nexmon firmware runs as the station (scans, 64 access points) and in monitor mode captures AWDL from nearby iPhones. Next: frames to userland, injection.
 
 ## What AirDrop needs
 
@@ -61,6 +61,60 @@ more. There are two ways to do it:
 Both need nexmon-patched firmware first. Step 0 is to get the S10's firmware into monitor mode with injection under
 our driver: load the nexmon patch, run `nexutil`'s `-m` equivalent through the firmware's ioctl, and capture AWDL
 action frames from a nearby iPhone.
+
+## Step 0 findings (2026-11-29): nexmon on our firmware as it is
+
+- nexmon's tree has `firmwares/bcm4375b1/18_41_117_sta/`, the memory layout of **our** firmware. Its
+  `bcmdhd_sta.bin_b1` is byte for byte the phone's (1297036 bytes, sha256 1676f46ce56b96f5...). No older blob is
+  needed. Nobody has written the patch for 18_41_117 yet. `patches/bcm4375b1/` has 18_38_18 and 18_41_8_9 only.
+- The 18_41_8_9 monitor-mode and injection patch uses 10 RAM functions and 4 hook sites that move from version to
+  version. Everything else is ROM, marked `FW_VER_ALL`, the same on every B1 chip. These were mapped to 18_41_117 by
+  matching the code with BL and literal-load offsets masked. The scripts are `match.py` and `hook.py` in the job's
+  tmp/nexmon.
+
+  | symbol (18_41_8_9) | 8_9 | 117 | how |
+  |---|---|---|---|
+  | called_by_wlc_ioctl | 0x1FD9BC | 0x2020E8 | 48 B match; the ioctl table pointer at 0x1819A0 holds 0x2020E9 |
+  | path_to_..._rssi_compute | 0x232E0E | 0x23A9BE | 48 B |
+  | wlc_recv | 0x231DE0 | 0x2398C4 | 24 B |
+  | memcpy | 0x1845A0 | 0x1845FC | 48 B |
+  | pkt_buf_get_skb | 0x1876A8 | 0x186E58 | 48 B |
+  | pkt_buf_free_skb | 0x187718 | 0x186EC8 | 48 B |
+  | wl_set_copycount_bytes | 0x1D5CBC | 0x1D8224 | 48 B |
+  | wlc_okc_attach | 0x271C00 | 0x279070 | 48 B |
+  | wlc_tunables_init | 0x267594 | 0x26EC84 | through its caller (one immediate differs) |
+  | wlc_sendctl | 0x1D7CF8 | 0x1D9E70 | 48 B |
+  | rssi BLPatch site (wlc_recv+0xCA) | 0x231EAA | 0x23998E | same code |
+  | exit_wlc_recv BPatch site | 0x231EB0 | 0x239994 | overwritten: `ldrb r2,[r6,#0xE]; lsls r2,r2,#0x1F` (r2, not r1 as in 8_9) |
+  | exit_wlc_recv continue | 0x231EB4 | 0x239998 | |
+  | exit_wlc_recv quit (monitor == 2) | 0x23203C | 0x239B02 | same 20 B |
+  | wlc_okc_attach_hook BLPatch site | 0x265502 | 0x26CC7E | the one BL to wlc_okc_attach |
+
+- The D11 ucode is not modified. nexmon only recompresses it from the RAM file to make room, so no ucode work is
+  needed. Every hook is in RAM, so the ROM dump (`rom.bin`) is only needed for nexmon's "complete" image. The patch
+  should build without it, though this is untested.
+- Next:
+  1. Build the patch (nexmon toolchain: arm-none-eabi gcc plus its gcc plugin) into a patched `bcmdhd_sta.bin_b1`.
+  2. Load it with our brcmfmac.
+  3. Set monitor mode the nexmon way (WLC_SET_MONITOR 108 = 2, radiotap).
+  4. Capture AWDL action frames on channel 6 from a nearby iPhone.
+
+## Step 0 on the device (2026-11-29)
+
+- v189x: Wi-Fi with `wifi_fw=nexmon.bin` hung at `WLC_UP` (ioctl 2 never answered, then `brcmf_dongle_scantime -5`).
+  Cause: `gen/ucode1_compressed.bin` was 0 bytes, because the first build ran before a `zlib-flate` existed and make
+  never redid it. The firmware downloaded an empty ucode. Rebuilt (33350 bytes, zlib, checked to decompress to
+  ucode1.bin). Every other address was verified against the blob.
+- v189y: station mode with the nexmon firmware: scans fine (61-64 access points).
+- v189z: `wifi_mon=6` (lx_cfg.c): 20 s after the station is offered, `chanspec` 0x1006, then `WLC_SET_MONITOR` 2
+  (GET_MONITOR afterwards 0x80000002). Frames arrive up the ordinary data path (lx_netif_rx()), radiotap first, and
+  none is flagged 802.11. In 110 s: 6920 frames, of them AWDL **PSF 351, MIF 132, data 24 from 4 senders**, with an
+  iPhone's AirDrop share sheet open nearby. The MIF is 889 bytes: category 127, 00:17:f2, type 8, version 0x10,
+  subtype 3, then TLVs. The kernel's scans and joins are refused while monitoring.
+
+Next: a channel for raw frames between the kernel and a daemon (rx with radiotap, tx through nexmon's injection),
+then OWL's AWDL state machine (sync to the master's PSF/MIF, availability windows, channel 6/149 hopping) and
+OpenDrop's BLE wake-up plus `/Discover`.
 
 ## Sources
 

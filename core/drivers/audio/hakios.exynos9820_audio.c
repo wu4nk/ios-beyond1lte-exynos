@@ -14,8 +14,7 @@
  * the amplifiers' GLOBAL_EN (no PUP_DONE otherwise), the analog gain at most the stock music value (17).
  *
  * What differs from Windows, and why:
- *   - the ring: 256 KB below 4 GB that the loader keeps for it (/chosen hakios-audio-dma, 512 KB: the microphones' ring after
- *     it, their section below; XNU's RAM on the S10 is all
+ *   - the ring: 256 KB below 4 GB that the loader keeps for it (/chosen hakios-audio-dma; XNU's RAM on the S10 is all
  *     above 4 GB and RDMA0's address registers are 32 bits), mapped uncached here;
  *   - ABOX's SysMMU (0x18E00000) is only read: the boot leaves it passing addresses through (CTRL 4: enable bit 0 clear),
  *     and exynos-woa found that writing it without page tables stalls every ABOX master;
@@ -84,7 +83,15 @@ struct block {
 static struct block pmu = { "PMU (AUD)", 0x15861000, 0x1000, 0 };      /* PMU 0x15860000, the page of AUD_STATUS */
 static struct block cmu = { "CMU_AUD", 0x18C00000, 0x3000, 0 };
 static struct block sysreg = { "SYSREG_AUD", 0x18C10000, 0x1000, 0 };
-static struct block abox = { "ABOX", 0x18C50000, 0x4000, 0 };   /* through WDMA1 (0x3100) */
+static struct block abox = { "ABOX", 0x18C50000, 0x4000, 0 };
+/*
+ * b1v186: the codec <-> ABOX UAIF0 link's bit clock. exynos-woa (and b1v152-185) inverted it on both sides (the codec's
+ * AIF1_BCLK_INV, UAIF0 BCLK_POLARITY 0: "IB"); Samsung's own DT links UAIF0 to the CS47L93 with a plain one ("i2s", no
+ * bitclock-inversion: NB). The user's "rè rè như rò điện" in the microphone: single samples wrong by 2048 or 4096 now
+ * and then, bits 0-12 alike and hardly 13-15 -- bits read as their line changes, a link sampled on the wrong edge.
+ * bclk_nb: both sides plain (boot-arg s10_bclk=0 the old way); s10_ab=1: the two in turn, a capture each.
+ */
+static bool bclk_nb = true;   /* through WDMA1 (0x3100) */
 static struct block gpio_aud = { "GPIO_AUD", 0x18C60000, 0x1000, 0 };
 static struct block mmu = { "SYSMMU_ABOX", 0x18E00000, 0x1000, 0 };
 static struct block i2c = { "hsi2c_38", 0x109A0000, 0x1000, 0 };
@@ -1964,7 +1971,8 @@ codec_clk_on(unsigned user)
 		codec_wr(C_GPIO5_CTRL_1 + 2 * i, 0x2000);       /* GPIO5..8: AIF1 */
 	}
 	codec_wr(C_AIF1_FORMAT, 0x0000);                        /* DSP-A */
-	codec_wr(C_AIF1_BCLK_CTRL, 0x008F | 0x0020);            /* BCLK inverted, 6.144 MHz, the codec its master */
+	/* 6.144 MHz, the codec its master; BCLK inverted as exynos-woa has it, or not (b1v186: bclk_nb, see uaif0_polarity) */
+	codec_wr(C_AIF1_BCLK_CTRL, (bclk_nb ? 0x000F : 0x008F) | 0x0020);
 	codec_wr(C_AIF1_TX_PIN_CTRL, 0x0001);                   /* LRCLK master */
 	codec_wr(C_AIF1_RX_PIN_CTRL, 0x0001);
 	codec_wr(C_AIF1_RX_BCLK_RATE, 0x0080);                  /* 128 bit clocks a frame */
@@ -2107,7 +2115,7 @@ uaif0_link(void)
 	}
 	wr(&gpio_aud, GPIO_GPB0_CON, (rd(&gpio_aud, GPIO_GPB0_CON) & ~0x000FFFF0u) | 0x00022220u);
 	wr(&abox, ABOX_QCHANNEL_DISABLE, rd(&abox, ABOX_QCHANNEL_DISABLE) | (1u << 2));     /* UAIF0's BCLK kept */
-	wr(&abox, ABOX_UAIF0_CTRL1, 0x1B4DF7DFu);       /* DSP-A, 4 slots x 32 bits */
+	wr(&abox, ABOX_UAIF0_CTRL1, 0x1B4DF7DFu | (bclk_nb ? 1u << 23 : 0));    /* DSP-A, 4 slots x 32 bits; BCLK_POLARITY */
 	wr(&abox, ABOX_UAIF0_CTRL0, 0x01000010u);       /* a slave: the codec drives BCLK and LRCLK */
 	uaif0_linked = true;
 	say("s10 mic: UAIF0 linked: DIV_UAIF0 %#x -> %#x, MUX_UAIF0 %#x -> %#x, gpb0 CON %#x -> %#x, UAIF0 CTRL0 %#x CTRL1 %#x\n",
@@ -2198,6 +2206,7 @@ capture_position(uint32_t *status)
 #define C_MICD_CLAMP_CONTROL    0x02C6u
 #define C_JACK_DETECT_ANALOGUE  0x02D3u
 #define C_OUTPUT_ENABLES_1      0x0400u         /* 0x000C OUT2L and OUT2R */
+#define C_OUTPUT_VOLUME_RAMP    0x0409u         /* [6:4] OUT_VD_RAMP, [2:0] OUT_VI_RAMP (madera.h) */
 #define C_DAC_DIG_VOL_2L        0x0419u
 #define C_DAC_DIG_VOL_2R        0x041Du
 #define C_OUT2LMIX_SRC1         0x0690u
@@ -2306,6 +2315,14 @@ hp_start(void)
 	codec_take();
 	clamp = codec_rd(C_HEADPHONE_DETECT_0);
 	if (!(clamp & 0x8000) && before != after) {
+		/*
+		 * b1v189: "tai nghe bị tạch phát khi mới mở nhạc": the DAC (muted by hp_stop()) was unmuted at once into the
+		 * music already playing. The unmute now ramps up, 2 ms per 6 dB (OUT_VI_RAMP 3), from the output turned on
+		 * with the DAC still muted.
+		 */
+		codec_wr(C_DAC_DIG_VOL_2L, 0x0200 | 0x0100 | HP_DAC_VOL);
+		codec_wr(C_DAC_DIG_VOL_2R, 0x0200 | 0x0100 | HP_DAC_VOL);
+		codec_update(C_OUTPUT_VOLUME_RAMP, 0x0007, 0x0003);
 		codec_update(C_OUTPUT_ENABLES_1, 0x000C, 0x000C);
 		delay(12000);
 		shorted = codec_rd(C_IRQ1_RAW_STATUS_12);
@@ -2323,11 +2340,12 @@ hp_start(void)
 	    (shorted & 0x000C) ? "A SHORT CIRCUIT" : "playing", before, after, rd(&abox, ABOX_UAIF0_STATUS),
 	    codec_rd(C_OUTPUT_ENABLES_1), clamp, shorted == 0xFFFF ? 0 : shorted);
 	say("s10 hp: %s: RDMA0 at %u then %u frames 3 ms later (STATUS %#x), UAIF0 CTRL0 %#x STATUS %#x, ROUTE_CTRL0 %#x; "
-	    "OUT2 mix %#x/%#x, OUT_EN1 %#x, DAC %#x/%#x, clamp %#x, short %#x\n",
+	    "OUT2 mix %#x/%#x, OUT_EN1 %#x, DAC %#x/%#x, ramp %#x, clamp %#x, short %#x\n",
 	    shorted == 0xFFFF ? (before == after ? "NO CLOCK FROM THE CODEC (RDMA0 still)" : "THE OUTPUT IS CLAMPED") :
 	    (shorted & 0x000C) ? "A SHORT CIRCUIT ON THE OUTPUT" : "playing to the headphones", before, after, status,
 	    rd(&abox, ABOX_UAIF0_CTRL0), rd(&abox, ABOX_UAIF0_STATUS), rd(&abox, ABOX_ROUTE_CTRL0), codec_rd(C_OUT2LMIX_SRC1),
-	    codec_rd(C_OUT2RMIX_SRC1), codec_rd(C_OUTPUT_ENABLES_1), codec_rd(C_DAC_DIG_VOL_2L), codec_rd(C_DAC_DIG_VOL_2R), clamp,
+	    codec_rd(C_OUT2RMIX_SRC1), codec_rd(C_OUTPUT_ENABLES_1), codec_rd(C_DAC_DIG_VOL_2L), codec_rd(C_DAC_DIG_VOL_2R),
+	    codec_rd(C_OUTPUT_VOLUME_RAMP), clamp,
 	    shorted == 0xFFFF ? 0 : shorted);
 	codec_give();
 	if (shorted == 0xFFFF || (shorted & 0x000C)) {
@@ -2374,12 +2392,14 @@ static uint64_t drain_frames, drain_pulls;
  * has put in memory, so a read takes some of the ring's old frames. Checked here, not guessed: the last CHECK_FRAMES
  * frames copied are kept and looked at again at the next drain; a frame changed since = one read before WDMA1 wrote it.
  * And the cure exynos-woa has: only whole periods, up to the first frame of the period WDMA1 is in (STATUS [27:12]).
- * s10_mic_mode=0 the old way (256 behind), 1 whole periods (the default); s10_mic_ab=1 the two in turn, a capture each.
+ * s10_mic_mode=0 the old way (256 behind, the default), 1 whole periods; s10_ab=1 the two in turn, a capture each.
+ * Measured (b1v183, then s10_mab=1): 0 frames changed after being read of 480000 checked, either way: not the crackle.
  */
 #define CHECK_FRAMES            256u
 static int32_t check_val[CHECK_FRAMES];
-static uint32_t check_at, check_n, drain_mode = 1;
-static uint64_t drain_changed, drain_changed_drains, drain_checked;
+static uint32_t check_at, check_n, drain_mode;
+static uint64_t drain_changed, drain_changed_drains, drain_checked, drain_spikes;
+static int32_t sp_h[2];
 
 /*
  * What WDMA1 has written since the last look: slot 0 (DMIC1), the top 16 bits, into /dev/hakios-mic's ring. Called by
@@ -2456,6 +2476,17 @@ mic_drain(void)
 				uint32_t a0 = (uint32_t)(s0 < 0 ? -(s0 >> 16) : s0 >> 16), a1 = (uint32_t)(s1 < 0 ? -(s1 >> 16) : s1 >> 16);
 
 				cap_mono[i] = mic_clean(s0 >> 16);
+				{
+					/* b1v186: a single sample off its neighbours (a bit read wrong), by over 1000 */
+					int32_t v = s0 >> 16, d1 = sp_h[1] - sp_h[0], d2 = sp_h[1] - v;
+
+					if (((d1 > 1000 && d2 > 1000) || (d1 < -1000 && d2 < -1000)) &&
+					    (v - sp_h[0] < 0 ? sp_h[0] - v : v - sp_h[0]) * 2 < (d1 < 0 ? -d1 : d1)) {
+						drain_spikes++;
+					}
+					sp_h[0] = sp_h[1];
+					sp_h[1] = v;
+				}
 				drain_peak[0] = a0 > drain_peak[0] ? a0 : drain_peak[0];
 				drain_peak[1] = a1 > drain_peak[1] ? a1 : drain_peak[1];
 				drain_zeroes += s0 == 0;
@@ -2558,32 +2589,52 @@ mic_thread(__unused void *arg, __unused wait_result_t result)
 			if (wanted && !codec_broken) {
 				uint32_t status, p0, p1;
 
+				{
+					static uint32_t ab = 2;
+
+					if (ab == 2) {
+						uint32_t b = 1;
+
+						ab = 0;
+						PE_parse_boot_argn("s10_mic_mode", &drain_mode, sizeof(drain_mode));
+						PE_parse_boot_argn("s10_ab", &ab, sizeof(ab));
+						{
+							char t[16];
+
+							/* (the self test's runs, s10_vt=: the A/B too -- no room left for another boot-arg) */
+							if (PE_parse_boot_arg_str("s10_vt", t, sizeof(t))) {
+								ab = 1;
+							}
+						}
+						if (PE_parse_boot_argn("s10_bclk", &b, sizeof(b))) {
+							bclk_nb = b != 0;
+						}
+					}
+					if (ab == 1) {
+						bclk_nb = (starts & 1) != 0;    /* (the first capture, starts 0, the old way: inverted) */
+					}
+				}
 				if (!codec_mic_on()) {
 					say("s10 mic: the codec's clocks or the SPI failed: no microphone for the run\n");
 					codec_mic_off();
 					codec_broken = true;
 					continue;
 				}
+				/* (the link's bit clock as chosen, whether the codec's clocks were on already or not) */
+				codec_take();
+				codec_update(C_AIF1_BCLK_CTRL, 0x0080, bclk_nb ? 0 : 0x0080);
+				uint16_t bclk_reg = codec_rd(C_AIF1_BCLK_CTRL);
+				codec_give();
+				wr(&abox, ABOX_UAIF0_CTRL1, (rd(&abox, ABOX_UAIF0_CTRL1) & ~(1u << 23)) | (bclk_nb ? 1u << 23 : 0));
 				capture_start();
 				p0 = capture_position(&status);
 				delay(20000);
 				p1 = capture_position(&status);
 				say("s10 mic: listening (%llu): WDMA1 at %u then %u frames 20 ms later (STATUS %#x, CTRL %#x), UAIF0 CTRL0 %#x "
-				    "STATUS %#x, ROUTE_CTRL1 %#x, SPUM_CTRL0 %#x\n", ++starts, p0, p1, status,
-				    rd(&abox, ABOX_WDMA1 + WDMA_CTRL), rd(&abox, ABOX_UAIF0_CTRL0), rd(&abox, ABOX_UAIF0_STATUS),
-				    rd(&abox, ABOX_ROUTE_CTRL1), rd(&abox, ABOX_SPUM_CTRL0));
-				{
-					static uint32_t ab = 2;
-
-					if (ab == 2) {
-						ab = 0;
-						PE_parse_boot_argn("s10_mic_mode", &drain_mode, sizeof(drain_mode));
-						PE_parse_boot_argn("s10_mic_ab", &ab, sizeof(ab));
-					}
-					if (ab == 1) {
-						drain_mode = starts & 1 ? 0 : 1;        /* (the first capture the old way) */
-					}
-				}
+				    "CTRL1 %#x STATUS %#x, ROUTE_CTRL1 %#x, SPUM_CTRL0 %#x; the bit clock %s (codec AIF1_BCLK_CTRL %#x)\n", ++starts,
+				    p0, p1, status, rd(&abox, ABOX_WDMA1 + WDMA_CTRL), rd(&abox, ABOX_UAIF0_CTRL0), rd(&abox, ABOX_UAIF0_CTRL1),
+				    rd(&abox, ABOX_UAIF0_STATUS), rd(&abox, ABOX_ROUTE_CTRL1), rd(&abox, ABOX_SPUM_CTRL0),
+				    bclk_nb ? "plain (NB, as Samsung's)" : "inverted (IB, as exynos-woa's)", bclk_reg);
 				check_n = 0;
 				drain_changed = drain_checked = drain_changed_drains = 0;
 				hakios_audio_input_begin();
@@ -2614,9 +2665,11 @@ mic_thread(__unused void *arg, __unused wait_result_t result)
 			hakios_audio_input_counts(&skipped, &dry);
 			say("s10 mic: %llu frames in %llu ms (WDMA1 STATUS %#x); peaks DMIC1 %u, DMIC2 %u (of 32768); %u samples exactly 0, "
 			    "%u clipped; %llu skipped, %llu reads short; %llu reads pulled; read before written: %llu of %llu frames "
-			    "checked, in %llu drains (%s)\n", drain_frames, (now - began) / 1000, drain_status,
-			    drain_peak[0], drain_peak[1], drain_zeroes, drain_clipped, skipped, dry, drain_pulls - pulls_at,
-			    drain_changed, drain_checked, drain_changed_drains, drain_mode ? "whole periods" : "256 behind");
+			    "checked, in %llu drains (%s); %llu single-sample spikes (the bit clock %s)\n", drain_frames, (now - began) / 1000,
+			    drain_status, drain_peak[0], drain_peak[1], drain_zeroes, drain_clipped, skipped, dry, drain_pulls - pulls_at,
+			    drain_changed, drain_checked, drain_changed_drains, drain_mode ? "whole periods" : "256 behind", drain_spikes,
+			    bclk_nb ? "NB" : "IB");
+			drain_spikes = 0;
 			drain_peak[0] = drain_peak[1] = drain_zeroes = drain_clipped = 0;
 			said = now;
 		}

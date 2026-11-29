@@ -128,6 +128,13 @@ which_driver(void)
 int
 hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface)
 {
+	return hakios_gl_surface_texture_as(gl, surface, 0);
+}
+
+/* (the format rides above the ID: tools/mesa/surface-formats.patch, osmesa_surface_resource()) */
+int
+hakios_gl_surface_texture_as(struct hakios_gl *gl, uint32_t surface, unsigned format)
+{
 	static void (*image_target)(unsigned target, void *image);
 	static int asked, shares;
 
@@ -144,7 +151,7 @@ hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface)
 	}
 	while (glGetError() != 0) {
 	}
-	image_target(GL_TEXTURE_2D, (void *)(uintptr_t)surface);
+	image_target(GL_TEXTURE_2D, (void *)(uintptr_t)((uint64_t)format << 32 | surface));
 	return glGetError() == 0;
 }
 

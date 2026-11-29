@@ -94,11 +94,46 @@ drmOpenWithType(const char *name, const char *busid, int type)
 	return dup(connection_fd);
 }
 
+/*
+ * The fast way to HakiosMali (drivers/gpu/hakios.mali.cpp trapCall): one system call, IOConnectTrap6, instead of a
+ * Mach message each way (MIG and IOKit's dispatch on top), for every request -- the drawing thread spent about a
+ * quarter of its time in mach_msg2_trap on the Galaxy S10. The same structure, the same checks in the driver. Used
+ * when the kernel answers trap 0 with HFT2 (an older one does not: the message path, as before); HFT=0 in the
+ * environment keeps the message path.
+ */
+#define HAKIOS_TRAP_ABI         0x48465432u     /* "HFT2" */
+#define HAKIOS_TRAP_CAPS        0
+#define HAKIOS_TRAP_CALL        2
+#define HAKIOS_TRAP_BYTES       512
+static pthread_once_t trap_once = PTHREAD_ONCE_INIT;
+static bool trap_ok;
+/* IOKit has it on iOS too (its .tbd exports it); the SDK's header marks it unavailable there */
+extern kern_return_t trap6(io_connect_t, uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+    __asm__("_IOConnectTrap6");
+
+static void
+trap_probe(void)
+{
+	const char *value = getenv("HFT");
+
+	trap_ok = (value == NULL || strcmp(value, "0") != 0) &&
+	    (uint32_t)trap6(connection, HAKIOS_TRAP_CAPS, 0, 0, 0, 0, 0, 0) == HAKIOS_TRAP_ABI;
+	fprintf(stderr, "hakios-drm: requests to the GPU's driver %s\n", trap_ok ? "by the trap (HFT2)" :
+	    "by Mach messages (no trap in this kernel, or HFT=0)");
+}
+
 static int
 call(unsigned number, void *data, size_t size)
 {
 	size_t returned = size;
-	kern_return_t result = IOConnectCallStructMethod(connection, number, data, size, data, &returned);
+	kern_return_t result;
+
+	pthread_once(&trap_once, trap_probe);
+	if (trap_ok && data != NULL && size != 0 && size <= HAKIOS_TRAP_BYTES) {
+		result = trap6(connection, HAKIOS_TRAP_CALL, (uintptr_t)number, (uintptr_t)data, (uintptr_t)size, 0, 0, 0);
+	} else {
+		result = IOConnectCallStructMethod(connection, number, data, size, data, &returned);
+	}
 
 	switch (result) {
 	case 0:

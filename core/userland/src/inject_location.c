@@ -12,13 +12,10 @@
  * "compass" (the kernel's, xnu patch 1520). The samples are the 0xFF00/0x0A HID service backboardd makes from the
  * sensor hub's magnetometer (inject.c, /dev/hakios-sensors).
  *
- * So here: dispatch_once is interposed (__DATA,__interpose: every image's calls to it come here first), and when the
- * call is motionCaps()'s own (its predicate at 0x101cdf358) the two bits are taken out of the answer it keeps
- * (0x101cdf360) as soon as the real dispatch_once has put it there -- before motionCaps() reads it back, so no caller
- * ever sees them. motionCaps() is not called from the constructor: its once block asks for the model first, which
- * needs locationd's own initializers, and those run after ours (b1v090 did call it there: SIGSEGV at every start).
- * Only where the kernel's sensor hub runs (/dev/hakios-sensors), and only if the code at those addresses is what it
- * was read to be (another build of locationd: nothing is done).
+ * So here, before locationd's main() runs: motionCaps() is called once (its dispatch_once done, its answer in
+ * 0x101cdf360), and the two bits are taken out of the answer it keeps. Only where the kernel's sensor hub runs
+ * (/dev/hakios-sensors), and only if the code at those addresses is what it was read to be (another build of
+ * locationd: nothing is done).
  */
 #include <dispatch/dispatch.h>
 #undef dispatch_once                   /* the libSystem function itself, not the header's inline fast path */
@@ -87,39 +84,6 @@ code_is_known(uintptr_t slide)
 	return memcmp(a, caps, sizeof(caps)) == 0 && memcmp(b, factory, sizeof(factory)) == 0;
 }
 
-static dispatch_once_t *volatile watch_pred;   /* motionCaps()'s predicate, once the code is known */
-static volatile uint64_t *watch_kept;
-static volatile int told;
-
-static void
-take_bits(const char *when)
-{
-	uint64_t caps = *watch_kept;
-
-	if ((caps & CAPS_AOP_COMPASS) != 0) {
-		*watch_kept = caps & ~CAPS_AOP_COMPASS;
-	}
-	if (!told) {
-		told = 1;
-		say("hakios: locationd: motionCaps %llx -> %llx (%s): the compass is CLCompass6, the IOHID one (the sensor "
-		    "hub's), not the AOP's\n", (unsigned long long)caps, (unsigned long long)*watch_kept, when);
-	}
-}
-
-static void
-hakios_dispatch_once(dispatch_once_t *predicate, dispatch_block_t block)
-{
-	dispatch_once(predicate, block);        /* (not interposed here: dyld leaves the interposing image's own calls) */
-	if (predicate == watch_pred && watch_pred != NULL) {
-		take_bits("its once block done");
-	}
-}
-
-__attribute__((used, section("__DATA,__interpose")))
-static const struct { const void *replacement, *replacee; } interposers[] = {
-	{ (const void *)(uintptr_t)hakios_dispatch_once, (const void *)(uintptr_t)dispatch_once },
-};
-
 __attribute__((constructor))
 static void
 hakios_location_init(void)
@@ -127,6 +91,9 @@ hakios_location_init(void)
 	const char *name = getprogname();
 	uintptr_t slide;
 	int found;
+	uint64_t (*motion_caps)(void);
+	volatile uint64_t *kept;
+	uint64_t caps;
 
 	if (name == NULL || strcmp(name, "locationd") != 0) {
 		return;
@@ -143,15 +110,20 @@ hakios_location_init(void)
 	if (!code_is_known(slide)) {
 		const uint32_t *a = (const uint32_t *)(MOTION_CAPS + slide), *b = (const uint32_t *)(COMPASS_FACTORY + slide);
 
-		say("hakios: locationd: slide %lx: code %08x %08x / %08x %08x %08x is not the locationd of 16.5 (20F66) this "
-		    "was read from: the compass left as it is\n", (unsigned long)slide, a[0], a[1], b[0], b[1], b[2]);
+		say("hakios: locationd: slide %lx (dyld's for image 0: %lx): code %08x %08x / %08x %08x %08x is not the "
+		    "locationd of 16.5 (20F66) this was read from: the compass left as it is\n", (unsigned long)slide,
+		    (unsigned long)_dyld_get_image_vmaddr_slide(0), a[0], a[1], b[0], b[1], b[2]);
 		return;
 	}
-	watch_kept = (volatile uint64_t *)(MOTION_CAPS_KEPT + slide);
-	watch_pred = (dispatch_once_t *)(MOTION_CAPS_PRED + slide);
-	if (*watch_pred == ~0l) {
-		take_bits("already asked");     /* (not expected: nothing of locationd's has run yet) */
-	} else {
-		say("hakios: locationd: slide %lx: watching motionCaps()'s dispatch_once\n", (unsigned long)slide);
+	motion_caps = (uint64_t (*)(void))(MOTION_CAPS + slide);
+	caps = motion_caps();
+	kept = (volatile uint64_t *)(MOTION_CAPS_KEPT + slide);
+	if (*kept != caps) {
+		say("hakios: locationd: motionCaps() answered %llx but keeps %llx: left as it is\n", (unsigned long long)caps,
+		    (unsigned long long)*kept);
+		return;
 	}
+	*kept = caps & ~CAPS_AOP_COMPASS;
+	say("hakios: locationd: motionCaps %llx -> %llx: the compass is CLCompass6, the IOHID one (the sensor hub's), "
+	    "not the AOP's\n", (unsigned long long)caps, (unsigned long long)*kept);
 }

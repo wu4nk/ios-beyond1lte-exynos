@@ -298,8 +298,8 @@ torch_thread(void *arg, __unused wait_result_t result)
 		bus.ipclk_mhz = (mux & 0x10) ? 400 / (div + 1) : 26;
 		say("s2mpb02: 1: USI10's clock: mux %x, divider %u: %u MHz\n", mux, div + 1, bus.ipclk_mhz);
 	}
-	say("s2mpb02: 1: torch1 (gpg2-4): CON %x DAT %x; flash1 (gpg3-%u): CON %x DAT %x\n", FLASH_PIN,
-	    (rd(peric0 + GPG2, 0) >> (4 * TORCH_PIN)) & 0xf, (rd(peric0 + GPG2, 4) >> TORCH_PIN) & 1,
+	say("s2mpb02: 1: torch1 (gpg2-4): CON %x DAT %x; flash1 (gpg3-%u): CON %x DAT %x\n",
+	    (rd(peric0 + GPG2, 0) >> (4 * TORCH_PIN)) & 0xf, (rd(peric0 + GPG2, 4) >> TORCH_PIN) & 1, FLASH_PIN,
 	    (rd(peric1 + GPG3, 0) >> (4 * FLASH_PIN)) & 0xf, (rd(peric1 + GPG3, 4) >> FLASH_PIN) & 1);
 	hakios_hsi2c_power(&bus);
 	hakios_hsi2c_reset(&bus);
@@ -387,7 +387,7 @@ hakios_s2mpb02_torch_init(void)
 	if (steps == 0) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != 0x10000000) {
+	if (!s10 && pe_arm_get_soc_base_phys() != 0x10000000) {
 		return;                 /* not the Exynos 9810's (the POCO's torch=N is its own driver's) */
 	}
 	if (PE_parse_boot_argn("cam_s9", &camera, sizeof(camera)) && camera != 0) {

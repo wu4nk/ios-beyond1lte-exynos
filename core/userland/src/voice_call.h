@@ -20,8 +20,9 @@
 
 /*
  * ioctl(HAKIOS_VOICE_GET_CALL): the call whose voice the device carries now. `generation' changes with every call and
- * every change of its codec. read(): the far end's payloads, whole records {u16 length, u16 RTP sequence, payload}
- * (little-endian), as many as fit; never waits. write(): one payload of ours (20 ms), at most 64 bytes.
+ * every change of its codec. read(): the far end's payloads, whole records {u16 length, u16 frame index, payload}
+ * (little-endian; the index: the RTP timestamp over a frame's 160/320 samples, low 16 bits), as many as fit; never
+ * waits. write(): one payload of ours (20 ms), at most 64 bytes.
  */
 struct hakios_voice_call {
 	uint32_t active;        /* a call with media is up */
@@ -32,6 +33,11 @@ struct hakios_voice_call {
 	uint32_t pt;            /* the RTP payload type */
 };
 #define HAKIOS_VOICE_GET_CALL   _IOR('v', 1, struct hakios_voice_call)
+/* ioctl(HAKIOS_VOICE_LOG): a line of the plug-in's into the kernel's log (which klogd keeps on the flash) */
+struct hakios_voice_log {
+	char text[160];
+};
+#define HAKIOS_VOICE_LOG        _IOW('v', 2, struct hakios_voice_log)
 
 /* where samples come from or go to */
 enum voice_end {

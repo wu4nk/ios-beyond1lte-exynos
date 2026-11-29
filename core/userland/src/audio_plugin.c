@@ -1375,6 +1375,18 @@ actuator_write(const int16_t *samples, UInt32 frames)
  */
 static UInt64 codec_heard_at;           /* mach_absolute_time() of the codec output's last write to the sink */
 
+/* b1v189: the codec device doing I/O (lock not needed: a word read) */
+static bool
+codec_running(void)
+{
+	for (size_t i = 0; i < DEVICES; i++) {
+		if (devices[i].object == OBJECT_CODEC) {
+			return devices[i].running != 0;
+		}
+	}
+	return false;
+}
+
 static bool
 silent(const SInt16 *buffer, UInt32 samples)
 {
@@ -1395,9 +1407,6 @@ receiver_write(const void *buffer, UInt32 frames)
 
 	if ((receiver_muted && hp_muted) || sink < 0) {
 		return;
-	}
-	if (receiver_muted && silent(in, frames * 4) && !(route_known && route.jack != 0)) {
-		return;                 /* (b1v189: nothing to play, and the speakers in use: theirs plays) */
 	}
 	codec_heard_at = mach_absolute_time();
 	while (frames > 0) {
@@ -1458,11 +1467,16 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 			 * (the codec's output is what plays now.) b1v189: with the wired headphones a route of their own (the
 			 * codec's channels 1-2) the speaker device runs as well -- its "Wired Headphones Reference" port -- and
 			 * what it wrote went into the one sink between the codec's writes: "âm thanh tai nghe bị ngắt quãng".
-			 * While the codec plays to the headphones the speaker's writes are dropped, silent or not.
+			 * While the codec does I/O with the headphones its route, the speaker's writes are dropped, silent or
+			 * not: v189x dropped them only once the codec had written sound, and the speaker's first cycles of a
+			 * start still went in ("tạch phát khi mới mở nhạc").
 			 */
-			if (stream == OBJECT_SPEAKER_OUTPUT && codec_heard_at != 0 &&
-			    (Float64)(mach_absolute_time() - codec_heard_at) < ticks_per_frame * HAKIOS_AUDIO_RATE / 20 &&
-			    ((!hp_muted && route_known && route.jack != 0) || silent(buffer, frames * d->output_channels))) {
+			UInt64 now = mach_absolute_time();
+			Float64 window = ticks_per_frame * HAKIOS_AUDIO_RATE / 20;
+
+			if (stream == OBJECT_SPEAKER_OUTPUT && ((!hp_muted && route_known && route.jack != 0 && codec_running()) ||
+			    (codec_heard_at != 0 && (Float64)(now - codec_heard_at) < window &&
+			    silent(buffer, frames * d->output_channels)))) {
 				written += frames;
 				return 0;
 			}

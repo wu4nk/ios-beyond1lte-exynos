@@ -4,7 +4,7 @@
  * still leaves it behind. As exynos-woa's S10eAgent does under Windows: what is wanted is collected from inside the
  * running system, through the storage driver that is working, not from RAM after a reset.
  *
- * Every SECONDS (10 by default), and every second once a shutdown has begun (launchd's SIGTERM, or the kernel's "hakios: shutdown:" line), the kernel's message buffer
+ * Every SECONDS (10 by default), and every 2 s after SIGTERM (launchd's, at a shutdown), the kernel's message buffer
  * (proc_kmsgbuf; made 1 MB first: kern.msgbuf) goes into one slot of /private/var/log/hakios-klog.ring: 16 slots of
  * 256 KB, written in turn, each "HKLOGSLOT seq=N up=S len=L\n" then the text, written in place (the file is made once,
  * all its blocks allocated) and F_FULLFSYNC'd. From TWRP, which cannot mount HFS Plus: install-twrp.sh klog reads the
@@ -166,7 +166,7 @@ main(int argc, char **argv)
 		ring_write(stop == 1 ? "SIGTERM" : stop == 2 ? "kernel shutdown" : "every");
 	}
 	/*
-	 * A shutdown (launchd's SIGTERM): on every second until launchd's SIGKILL or the end, so that a shutdown that never ends
+	 * A shutdown (launchd's SIGTERM): on every 2 s until launchd's SIGKILL or the end, so that a shutdown that never ends
 	 * (the S10: Settings > Shut Down did not) says how far it got
 	 */
 	for (;;) {
