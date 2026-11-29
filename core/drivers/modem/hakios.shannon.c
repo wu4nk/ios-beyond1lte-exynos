@@ -6091,6 +6091,14 @@ ims_step(uint32_t ms)
 	 * network backs off a device that keeps asking)
 	 */
 	static uint32_t hold_until, defines;
+	/*
+	 * b1v191: the REGISTERs of state 7 (sent7 of them so far), and whether a CS call held the registration up. A call
+	 * dialled before the registration was done went to 3G (CSFB); the REGISTERs sent then and right after it, while the
+	 * phone was still on 3G, were never answered and used up the six of the run: no VoLTE until the next boot (runs
+	 * v191b/c; v191d, no early call: REGISTERED at 74 s).
+	 */
+	static uint32_t sent7, last7;
+	static bool held_by_call;
 
 	if (ims_registered) {
 		ims_call_tick(ms);      /* b1v174: VoLTE calls */
@@ -6099,7 +6107,23 @@ ims_step(uint32_t ms)
 		if (state >= 3 && state < 9 && ms % 250 == 0) {
 			ap2cp_msg(MASK_INT_VALID | MASK_SEND_DATA);     /* the SIP of a VoLTE call goes on */
 		}
+		if (!ims_registered && state >= 3 && state < 9) {
+			held_by_call = true;
+		}
 		return;
+	}
+	if (held_by_call) {
+		/* the call is over: 5 s to be back on LTE, then the registration again, its tries counted afresh */
+		held_by_call = false;
+		if (!ims_registered && state >= 3 && state < 9) {
+			if (ims_challenged && !ims_aka_ok) {
+				ims_challenged = ims_have_chal = ims_auth_sent = false;      /* that challenge's REGISTER was lost */
+			}
+			sent7 = 0;
+			at = state == 7 ? ms - 10000 : ms;
+			printf("shannon: 6: ims: a CS call held the registration up (state %u): again in %u s\n", state,
+			    state == 7 ? 5 : state == 4 ? 20 : state == 6 ? 15 : 3);
+		}
 	}
 	if (ims_refused && (state < 3 || state == 9)) {
 		hold_until = ms + 30000;
@@ -6258,9 +6282,7 @@ ims_step(uint32_t ms)
 	}
 	if (want && state == 7 && (ims_pcscf6[0][0] != 0 || ims_pcscf[0][0] != 0) && !ims_challenged) {
 		/* b1v155: a third at +15 s, then every 20 s (UDP: nothing resends it), eight in all; b1v167 IPv4 too, until
-		 * an answer comes */
-		static uint32_t sent7, last7;
-
+		 * an answer comes (sent7, last7: above) */
 		if (ms - at >= 15000 && sent7 < 6 && (sent7 == 0 || ms - last7 >= 20000)) {
 			sent7++;
 			last7 = ms;
