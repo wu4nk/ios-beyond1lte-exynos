@@ -132,7 +132,7 @@ BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',)
 # (/Library is the wallpapers and a few tables of regional settings, apart from the sounds)
 HEALTH = 'System/Library/Health/'
 SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra/',
-               'usr/standalone/', 'Library/Audio/', 'Library/Ringtones/',
+               'usr/standalone/', 'Library/Audio/',
                HEALTH + 'Assets/FitnessUIAssets.bundle/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
 BIG_PROGRAM = 10 << 20           # daemons bigger than this (lskdd, ...) are not on the way to the screen
@@ -140,11 +140,22 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (lskdd, ...) are not
 # -- Weather and its widget, Maps, the clock's cities' local weather -- and every app that asks for one
 # waits on a lookup that fails (userland/mkjobs.py runs it on demand; Scion gives it the phone's position)
 BIG_KEEP = ('usr/libexec/locationd',)
+# ... and these, of the frameworks, over the size the rule for frameworks keeps: callservicesd (5 MB), the calls'
+# daemon (TelephonyUtilities): without it the Phone app has no calls to make nor its *#06#, and every telephony
+# client's com.apple.telephonyutilities.callservicesdaemon.* lookup fails (the Galaxy S10's modem: userland's hakios-ccd)
+KEEP_FILES = ('System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd',)
 # sound, outside the directories above: the virtual audio device, a plug-in that all of mediaserverd's
 # audio goes through, with its tunings (signal processing chains) for this model and for any, and the
 # system's own sounds. Not the neural networks among the tunings, nor the sounds of the watch.
+# The ringtones too (17 MB): without them Settings' ringtone list fell back to its first entry at every pick and a
+# ringtone's preview was its vibration alone (ToneLibrary found no tone to play or keep).
+# And Bluetooth's audio plug-in (BTAudioHALPlugin.driver, 0.6 MB): bluetoothd publishes a headset's A2DP stream to it over
+# com.apple.BTAudioHALPlugin.xpc and the HAL in mediaserverd makes its output device of it; without it the headset
+# connected and its stream opened, then bluetoothd said "unable to sendMsg due to no available xpc client connections"
+# and iOS had no Bluetooth route to play to (the Galaxy S10, b1v125).
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/D22/', 'Library/Audio/Tunings/Generic/',
-         'System/Library/Audio/UISounds/')
+         'System/Library/Audio/UISounds/', 'Library/Ringtones/',
+         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 
@@ -186,6 +197,8 @@ def mode_bits(text):
 
 
 def wanted_file(path, size):
+    if path in KEEP_FILES:
+        return True
     lproj = re.search(r'/([^/]+)\.lproj/', path)
     if lproj and lproj.group(1) not in KEEP_LANG:
         return False

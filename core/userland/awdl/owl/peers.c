@@ -108,7 +108,7 @@ out:
 	if (!peer->is_valid && awdl_peer_is_valid(peer)) {
 		/* peer has turned valid */
 		peer->is_valid = 1;
-		log_info("add peer %s (%s)", ether_ntoa(&peer->addr), peer->name);
+		log_info("add peer %02x:%02x:%02x:..", peer->addr.ether_addr_octet[0], peer->addr.ether_addr_octet[1], peer->addr.ether_addr_octet[2]);	/* (HakiOS: no names nor full addresses) */
 		if (cb)
 			cb(peer, arg);
 	}
@@ -124,7 +124,7 @@ enum peers_status awdl_peer_remove(awdl_peers_t peers, const struct ether_addr *
 	if (status == MAP_MISSING)
 		return PEERS_MISSING;
 	if (peer->is_valid) {
-		log_info("remove peer %s (%s)", ether_ntoa(&peer->addr), peer->name);
+		log_info("remove peer %02x:%02x:%02x:..", peer->addr.ether_addr_octet[0], peer->addr.ether_addr_octet[1], peer->addr.ether_addr_octet[2]);	/* (HakiOS: no names nor full addresses) */
 		if (cb)
 			cb(peer, arg);
 	}
@@ -175,7 +175,7 @@ void awdl_peers_remove(awdl_peers_t peers, uint64_t before, awdl_peer_cb cb, voi
 	while (hashmap_it_next(it, NULL, (any_t *) &peer) == MAP_OK) {
 		if (peer->last_update < before) {
 			if (peer->is_valid) {
-				log_info("remove peer %s (%s)", ether_ntoa(&peer->addr), peer->name);
+				log_info("remove peer %02x:%02x:%02x:..", peer->addr.ether_addr_octet[0], peer->addr.ether_addr_octet[1], peer->addr.ether_addr_octet[2]);	/* (HakiOS: no names nor full addresses) */
 				if (cb)
 					cb(peer, arg);
 			}
