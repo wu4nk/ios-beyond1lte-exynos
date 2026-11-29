@@ -1,0 +1,5 @@
+0ee3263f944ea721c355f826aa90d636d012a512 Mon Oct 12 11:24:20 2026 +0200
+OWL (https://github.com/seemoo-lab/owl, GPLv3, see LICENSE): src/ of the commit above, with
+  - log.c left out (../log.c: the same API, MAC addresses masked, rate-limited, to stderr);
+  - peers.c: the peers' names taken out of the log lines.
+radiotap/ (../radiotap): radiotap-library, ISC (COPYING).
