@@ -108,9 +108,25 @@ say(const char *format, ...)
 	return printf("%s", line);
 }
 
-#define DECON_PA                0x16030000UL
-#define DPP_PA                  0x16020000UL
-#define DMA_PA                  0x16070000UL
+/*
+ * The Galaxy S10's (Exynos 9820, beyond1lte; Samsung's dpu20/cal_9820, read for these facts: regs-decon.h, regs-dpp.h,
+ * decon_reg.c DPU_DMA2CH, decon_cal.h): the same DECON, IDMA and DPP registers at the same offsets, the blocks at
+ * 0x19030000 (DECON), 0x19021000 (DPP) and 0x19071000 (IDMA) on, in the order G0 G1 VG VGF VGS VGRFS; but other channel
+ * numbers (0 G0, 1 VGRFS, 2 G1, 3 VGF, 4 VG, 5 VGS), a 6-bit IDMA format field, and the scalers on VGS and VGRFS: the
+ * scaler used is VGS (block 4, channel 5). Its boot framebuffer is UEFI's 1440 x 3040 at 0xCA000000 on G0 (exynos-woa
+ * notes/gpu-hw-path.md, run h3k, read on this phone). None of XNU's RAM is below 4 GB there either: the scan-out's memory
+ * is 72 MB the loader keeps from UEFI below 4 GB (dpu_mem_at=, xnuloader/loader.c): three buffers of 12 MB for fb_dpp,
+ * then fb_zc's three slots.
+ */
+static bool soc9820;
+/* the scan-out's memory: the S9's ranges of sys/hakios.exynos9810_mem.h, or the S10's from dpu_mem_at= */
+static uint64_t scan_memory_pa = EXYNOS9810_MEM_DPU_SCAN_PA, scan_memory_end = EXYNOS9810_MEM_DPU_SCAN_END;
+static uint64_t scan_pool_pa = EXYNOS9810_MEM_DPU_POOL_PA;   /* S9: 0xDEC00000, above the camera's, UFS's and Wi-Fi's */
+static unsigned scan_slots = (unsigned)((EXYNOS9810_MEM_DPU_POOL_END - EXYNOS9810_MEM_DPU_POOL_PA) / (12ULL << 20));
+static uint64_t decon_pa = 0x16030000UL, dpp_pa = 0x16020000UL, dma_pa = 0x16070000UL;
+#define DECON_PA                decon_pa
+#define DPP_PA                  dpp_pa
+#define DMA_PA                  dma_pa
 #define BLOCK_SIZE              0x7000          /* the common block and the six channels' */
 
 #define GLOBAL_CONTROL          0x000
@@ -135,7 +151,7 @@ say(const char *format, ...)
 #define IDMA_IRQ                0x004
 #define  IDMA_IRQ_ERRORS        ((1u << 21) | (1u << 19) | (1u << 17))
 #define IDMA_IN_CON             0x008
-#define  IN_CON_KEEP            ((0xffu << 19) | (0x1fu << 11))     /* IC_MAX and the format */
+#define  IN_CON_KEEP            ((0xffu << 19) | ((soc9820 ? 0x3fu : 0x1fu) << 11))     /* IC_MAX and the format */
 #define  IN_CON_ODD             ((7u << 8) | (3u << 6) | (1u << 3)) /* rotation and flips, AFBC, blocking */
 #define IDMA_OUT_CON            0x00C
 #define IDMA_SRC_SIZE           0x010
@@ -167,11 +183,17 @@ say(const char *format, ...)
 #define DPP_GATING              0xA54
 #define DPP_CFG_ERR             0xD08
 
-#define IDMA_VGF0               4               /* the blocks' order: G0 G1 VG0 VG1 VGF0 VGF1 */
-#define CHANNEL_VGF0            1
+/* the scaler's block and channel: the S9's VGF0 (block 4, channel 1), the S10's VGS (block 4, channel 5) */
+static unsigned scale_type = 4, scale_channel = 1;
+#define IDMA_VGF0               scale_type      /* the blocks' order: G0 G1 VG0 VG1 VGF0 VGF1 (9820: G0 G1 VG VGF VGS VGRFS) */
+#define CHANNEL_VGF0            scale_channel
 
-static const int type_of_channel[8] = { 2, 4, 5, 1, 3, 0, -1, -1 };
-static const char *const type_name[6] = { "G0", "G1", "VG0", "VG1", "VGF0", "VGF1" };
+static const int type_of_channel_9810[8] = { 2, 4, 5, 1, 3, 0, -1, -1 };
+static const int type_of_channel_9820[8] = { 0, 5, 1, 3, 2, 4, -1, -1 };
+static const char *const type_name_9810[6] = { "G0", "G1", "VG0", "VG1", "VGF0", "VGF1" };
+static const char *const type_name_9820[6] = { "G0", "G1", "VG", "VGF", "VGS", "VGRFS" };
+static const int *type_of_channel = type_of_channel_9810;
+static const char *const *type_name = type_name_9810;
 
 static vm_offset_t decon, dpp, dma;
 static int probed;                      /* 1: the DECON is as expected; -1: it is not, nothing is written */
@@ -244,9 +266,33 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
 		return probed > 0 ? 0 : -1;
 	}
 	probed = -1;
-	if (fb_phys != 0xCC000000ULL || width != 1440 || height != 2960 || rowbytes != 1440 * 4) {
+	if (fb_phys == 0xCA000000ULL && width == 1440 && height == 3040 && rowbytes == 1440 * 4) {
+		uint64_t at = 0;
+
+		soc9820 = true;
+		decon_pa = 0x19030000UL;
+		dpp_pa = 0x19020000UL;
+		dma_pa = 0x19070000UL;
+		type_of_channel = type_of_channel_9820;
+		type_name = type_name_9820;
+		scale_type = 4;                 /* VGS */
+		scale_channel = 5;
+		if (PE_parse_boot_argn("dpu_mem_at", &at, sizeof(at)) && at != 0 && (at & 0xFFFF) == 0 &&
+		    at + (72ULL << 20) <= (1ULL << 32)) {
+			scan_memory_pa = at;
+			scan_memory_end = at + (36ULL << 20);
+			scan_pool_pa = scan_memory_end;
+			scan_slots = 3;
+		} else {
+			scan_memory_pa = scan_memory_end = scan_pool_pa = 0;
+			scan_slots = 0;
+		}
+		say("exynos_dpu: the Galaxy S10's DPU (Exynos 9820): DECON %#llx, the scaler VGS (channel 5); memory below "
+		    "4 GB %s %#llx\n", decon_pa, at ? "from the loader at" : "NOT given (no dpu_mem_at=): none,", at);
+	} else if (fb_phys != 0xCC000000ULL || width != 1440 || height != 2960 || rowbytes != 1440 * 4) {
 		say("exynos_dpu: the boot framebuffer is at %#llx, %ux%u, %u bytes a row: not the S9's (0xcc000000, "
-		    "1440x2960): the DECON is left alone\n", fb_phys, width, height, rowbytes);
+		    "1440x2960) nor the S10's (0xca000000, 1440x3040): the DECON is left alone\n", fb_phys, width, height,
+		    rowbytes);
 		return -1;
 	}
 	decon = ml_io_map(DECON_PA, 0x2000);
@@ -306,10 +352,9 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
 	say("exynos_dpu: probe: as expected (window %u on %s reading the boot framebuffer, command mode, running; the "
 	    "boot channel's IDMA enable reads %x, not checked): flips and the scaler may be asked for\n", win,
 	    type_name[boot_type], rd(idma(boot_type), IDMA_ENABLE));
-	/* (sys/hakios.exynos9810_mem.h; SCAN_SLOTS below is the same count) */
-	say("exynos_dpu: memory: scan-out buffers %#llx-%#llx, fb_zc's pool %#llx-%#llx (%llu slots of 12 MB)\n",
-	    EXYNOS9810_MEM_DPU_SCAN_PA, EXYNOS9810_MEM_DPU_SCAN_END - 1, EXYNOS9810_MEM_DPU_POOL_PA,
-	    EXYNOS9810_MEM_DPU_POOL_END - 1, EXYNOS9810_MEM_SIZE(DPU_POOL) / (12ULL << 20));
+	/* (sys/hakios.exynos9810_mem.h on the S9; dpu_mem_at= on the S10) */
+	say("exynos_dpu: memory: scan-out buffers %#llx-%#llx, fb_zc's pool from %#llx (%u slots of 12 MB)\n",
+	    scan_memory_pa, scan_memory_end, scan_pool_pa, scan_slots);
 	return 0;
 }
 
@@ -322,8 +367,8 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
  * Shannon modem's region (modem_if, cp_ram_logging), then ABOX's. `count` buffers of `bytes` each from 0xD4000000,
  * 64 KB apart at least; physical addresses, the caller maps them (write-combined). 0 if they fit.
  */
-#define SCAN_MEMORY_PA          EXYNOS9810_MEM_DPU_SCAN_PA      /* 0xD4000000 (sys/hakios.exynos9810_mem.h) */
-#define SCAN_MEMORY_END         EXYNOS9810_MEM_DPU_SCAN_END     /* 0xD7000000 */
+#define SCAN_MEMORY_PA          scan_memory_pa  /* S9: 0xD4000000 (sys/hakios.exynos9810_mem.h); S10: dpu_mem_at= */
+#define SCAN_MEMORY_END         scan_memory_end /* S9: 0xD7000000 */
 /*
  * The buffers above take 34 MB at most (fb_flip's of the panel's size) of their 48 MB. fb_zc has a pool of its own, the
  * top of the gap above the camera's, UFS's and Wi-Fi's memory (sys/hakios.exynos9810_mem.h): the window server's own
@@ -331,11 +376,12 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
  * drawn into, and nothing is copied (MiniIOMobileFramebuffer.cpp). Slots of 12 MB, one surface each: the iPhone's
  * 1125 x 2436 at 4544 or 4608 bytes a row is 11 MB. Three slots; CoreAnimation keeps two display surfaces.
  */
-#define SCAN_POOL_PA            EXYNOS9810_MEM_DPU_POOL_PA      /* 0xDEC00000, above the camera's, UFS's and Wi-Fi's */
-#define SCAN_POOL_END           EXYNOS9810_MEM_DPU_POOL_END     /* 0xE1900000, secure_camera */
 #define SCAN_SLOT               (12ULL << 20)
-#define SCAN_SLOTS              ((unsigned)((SCAN_POOL_END - SCAN_POOL_PA) / SCAN_SLOT))
-_Static_assert(SCAN_SLOTS >= 2 && SCAN_SLOTS <= 32, "exynos_dpu: the pool holds CoreAnimation's two surfaces, and pool_used's bits");
+_Static_assert((EXYNOS9810_MEM_DPU_POOL_END - EXYNOS9810_MEM_DPU_POOL_PA) / SCAN_SLOT >= 2 &&
+    (EXYNOS9810_MEM_DPU_POOL_END - EXYNOS9810_MEM_DPU_POOL_PA) / SCAN_SLOT <= 32,
+    "exynos_dpu: the pool holds CoreAnimation's two surfaces, and pool_used's bits");
+#define SCAN_POOL_PA            scan_pool_pa
+#define SCAN_SLOTS              scan_slots
 static uint32_t pool_used;              /* a bit for every slot given out (SCAN_SLOTS <= 32) */
 static uint32_t scan_rowbytes;          /* the buffers' row length as attached: a flip back to them restores it */
 static uint32_t shown_rowbytes;         /* what the IDMA reads now */
@@ -345,8 +391,8 @@ hakios_scanout_memory(uint64_t bytes, unsigned count, uint64_t *phys)
 {
 	uint64_t step = (bytes + 0xFFFFULL) & ~0xFFFFULL;
 
-	if (probed <= 0) {
-		say("exynos_dpu: memory: not the S9's DECON as expected: no buffers of its own\n");
+	if (probed <= 0 || SCAN_MEMORY_PA == 0) {
+		say("exynos_dpu: memory: the DECON not as expected, or no memory below 4 GB for it: no buffers of its own\n");
 		return -1;
 	}
 	if (SCAN_MEMORY_PA + step * count > SCAN_MEMORY_END) {

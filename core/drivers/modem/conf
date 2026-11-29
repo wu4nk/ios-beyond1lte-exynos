@@ -14,3 +14,10 @@ driver MODEM
 	requires QMI UFS
 	help    the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1,
 	help    the SIM and the network registration. Research; needs fw-modem/ from the phone
+
+driver SHANNON
+	file    bsd/dev/hakios.shannon.c
+	requires UFS
+	help    the Galaxy S10's modem (beyond1lte): Samsung's Shannon CP started as Android's cbd does, its firmware
+	help    from "radio" and its NV from "efs" (both read only), EL3's signature check, the mailbox; on by itself on
+	help    beyond1lte (s10_cp=0 off, s10_cp=N steps 1 to N)

@@ -28,6 +28,12 @@
 #include <sys/hakios.lx.h>
 #include <sys/hakios.net.h>
 #include <sys/systm.h>
+#include <sys/conf.h>
+#include <sys/ioccom.h>
+#include <sys/uio.h>
+#include <sys/param.h>
+#include <sys/vnode.h>
+#include <miscfs/devfs/devfs.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 
@@ -716,6 +722,216 @@ lx_os_station_lost(int error)
 	hakios_sta_lost(error);
 }
 
+/*
+ * ---- AWDL: the radio's frames for a daemon of userland's (/dev/hakios-awdl, b1v190; docs/airdrop-research.md) ----
+ *
+ * With nexmon's firmware (wifi_fw=nexmon.bin) the radio can listen to everything on one channel and send frames of
+ * its caller's making. HAKIOS_AWDL_START puts it so, on a channel with an address of the daemon's (the station is
+ * left meanwhile; lx_cfg.c's lx_awdl_start()); from then on every frame of AWDL's heard (its BSSID 00:25:00:ff:94:73
+ * as address 3), radiotap header first, is read() one at a time (a read waits 100 ms at most and gives 0 bytes if
+ * none came), and what is written, one frame (radiotap header first) a write, is sent. The last close stops it.
+ */
+#define AWDL_SLOTS      128
+#define AWDL_SLOT       2400
+
+struct hakios_awdl_start {
+	uint32_t channel;
+	uint8_t address[6];
+	uint8_t pad[2];
+};
+struct hakios_awdl_counts {
+	uint64_t heard, dropped, sent, unsent;
+};
+#define HAKIOS_AWDL_START       _IOW('W', 1, struct hakios_awdl_start)
+#define HAKIOS_AWDL_STOP        _IO('W', 2)
+#define HAKIOS_AWDL_COUNTS      _IOR('W', 3, struct hakios_awdl_counts)
+
+struct awdl_slot {
+	uint32_t length;
+	uint8_t bytes[AWDL_SLOT];
+};
+static struct awdl_slot *awdl_ring;
+static uint32_t awdl_in, awdl_out;
+static volatile bool awdl_running;
+static struct hakios_awdl_counts awdl_counts;
+static uint8_t awdl_out_frame[AWDL_SLOT];
+static LCK_MTX_DECLARE(awdl_lock, &lx_lock_group);
+static LCK_MTX_DECLARE(awdl_send_lock, &lx_lock_group);
+
+/* the object's (lx_cfg.c); these when it is not built in */
+__attribute__((weak)) int
+lx_awdl_start(__unused unsigned channel, __unused const unsigned char *address)
+{
+	return ENXIO;
+}
+
+__attribute__((weak)) void
+lx_awdl_stop(void)
+{
+}
+
+__attribute__((weak)) int
+lx_awdl_send(__unused const unsigned char *frame, __unused unsigned long length)
+{
+	return ENXIO;
+}
+
+/* a frame of AWDL's heard (radiotap first): on the driver's interrupt thread */
+void lx_os_awdl_input(const unsigned char *frame, unsigned long length);
+void
+lx_os_awdl_input(const unsigned char *frame, unsigned long length)
+{
+	if (!awdl_running || awdl_ring == NULL || length > AWDL_SLOT) {
+		return;
+	}
+	lck_mtx_lock(&awdl_lock);
+	if (awdl_in - awdl_out >= AWDL_SLOTS) {
+		awdl_counts.dropped++;
+	} else {
+		struct awdl_slot *slot = &awdl_ring[awdl_in % AWDL_SLOTS];
+
+		memcpy(slot->bytes, frame, length);
+		slot->length = (uint32_t)length;
+		awdl_in++;
+		awdl_counts.heard++;
+		wakeup(&awdl_in);
+	}
+	lck_mtx_unlock(&awdl_lock);
+}
+
+static int
+awdl_read(__unused dev_t dev, struct uio *uio, int ioflag)
+{
+	struct awdl_slot *slot;
+	uint64_t deadline;
+	int error = 0;
+
+	lck_mtx_lock(&awdl_lock);
+	if (awdl_in == awdl_out && !(ioflag & IO_NDELAY)) {
+		clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+		(void)lck_mtx_sleep_deadline(&awdl_lock, LCK_SLEEP_DEFAULT, (event_t)&awdl_in, THREAD_ABORTSAFE, deadline);
+	}
+	if (awdl_in == awdl_out) {
+		lck_mtx_unlock(&awdl_lock);
+		return (ioflag & IO_NDELAY) ? EWOULDBLOCK : 0;
+	}
+	slot = &awdl_ring[awdl_out % AWDL_SLOTS];
+	lck_mtx_unlock(&awdl_lock);
+	/* (the slot stays ours until awdl_out moves: the writer never takes a slot not yet read) */
+	error = uiomove((caddr_t)slot->bytes, (int)MIN((user_ssize_t)slot->length, uio_resid(uio)), uio);
+	lck_mtx_lock(&awdl_lock);
+	awdl_out++;
+	lck_mtx_unlock(&awdl_lock);
+	return error;
+}
+
+static int
+awdl_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	user_ssize_t length = uio_resid(uio);
+	int error;
+
+	if (!awdl_running) {
+		return ENETDOWN;
+	}
+	if (length <= 0 || length > AWDL_SLOT) {
+		return EMSGSIZE;
+	}
+	lck_mtx_lock(&awdl_send_lock);
+	error = uiomove((caddr_t)awdl_out_frame, (int)length, uio);
+	if (error == 0) {
+		error = lx_awdl_send(awdl_out_frame, (unsigned long)length);
+		if (error == 0) {
+			awdl_counts.sent++;
+		} else {
+			awdl_counts.unsent++;
+		}
+	}
+	lck_mtx_unlock(&awdl_send_lock);
+	return error;
+}
+
+static int
+awdl_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+{
+	int error;
+
+	switch (cmd) {
+	case HAKIOS_AWDL_START: {
+		const struct hakios_awdl_start *start = (const struct hakios_awdl_start *)data;
+
+		if (awdl_ring == NULL) {
+			awdl_ring = kalloc_data(AWDL_SLOTS * sizeof(struct awdl_slot), Z_WAITOK | Z_ZERO);
+			if (awdl_ring == NULL) {
+				return ENOMEM;
+			}
+		}
+		lck_mtx_lock(&awdl_lock);
+		awdl_in = awdl_out = 0;
+		lck_mtx_unlock(&awdl_lock);
+		awdl_running = true;
+		error = lx_awdl_start(start->channel, start->address);
+		if (error != 0) {
+			awdl_running = false;
+		}
+		say("lx: awdl: started on channel %u for the daemon: %d\n", start->channel, error);
+		return error;
+	}
+	case HAKIOS_AWDL_STOP:
+		if (awdl_running) {
+			awdl_running = false;
+			lx_awdl_stop();
+		}
+		return 0;
+	case HAKIOS_AWDL_COUNTS:
+		*(struct hakios_awdl_counts *)data = awdl_counts;
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
+awdl_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	return 0;
+}
+
+/* (the last close) */
+static int
+awdl_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	if (awdl_running) {
+		awdl_running = false;
+		lx_awdl_stop();
+		say("lx: awdl: the daemon has gone: %llu frames heard (%llu dropped), %llu sent (%llu not)\n", awdl_counts.heard,
+		    awdl_counts.dropped, awdl_counts.sent, awdl_counts.unsent);
+	}
+	return 0;
+}
+
+static const struct cdevsw awdl_cdevsw = {
+	.d_open = awdl_open, .d_close = awdl_close, .d_read = awdl_read, .d_write = awdl_write,
+	.d_ioctl = awdl_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+static void
+awdl_device_make(void)
+{
+	static bool made;
+	int major;
+
+	if (made) {
+		return;
+	}
+	made = true;
+	major = cdevsw_add(-1, &awdl_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-awdl") == NULL) {
+		say("lx: awdl: /dev/hakios-awdl cannot be made\n");
+	}
+}
+
 /* ---- the driver ---------------------------------------------------------------------------------------- */
 
 /* The object has its own; this is the one of a kernel built without it. */
@@ -747,6 +963,7 @@ lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
 int
 hakios_lx_start(void)
 {
+	awdl_device_make();
 	return lx_start();
 }
 

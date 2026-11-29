@@ -58,6 +58,7 @@ bool hakios_mali_ready(void);
 bool hakios_mali_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_mali_address(uint64_t size, bool executable);
 bool hakios_mali_map(uint64_t gpu, uint64_t phys);
+bool hakios_mali_map_pages(uint64_t gpu, const uint64_t * phys, uint64_t count);
 void hakios_mali_mapped(void);
 void hakios_mali_unmap(uint64_t gpu, uint64_t size);
 void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
@@ -180,6 +181,8 @@ struct mali_buffer {
 	uint64_t address, size;
 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
 	struct mali_cpu_cache_stamp cpuCache;
+	bool closing;                           /* closed by the program while a job still had it: freed once that is done */
+	uint64_t cleaned;                       /* a program's own memory (surface->client): when its lines were last cleaned */
 };
 
 static IOLock * gMaliLock;
@@ -280,6 +283,8 @@ flushSurface(MiniIOSurface * s, unsigned stage)
  * GPU jobs does not dirty them. Wrapped external memory retains full cleaning.
  * This remains opt-in until real CPU-update and cross-app tests pass.
  */
+#define kExternalCleanNs        50000000ULL
+
 static void
 flushSubmit(struct mali_buffer * b)
 {
@@ -291,6 +296,24 @@ flushSubmit(struct mali_buffer * b)
 	}
 	uint32_t before = __atomic_load_n(&surface->shared()->seed, __ATOMIC_ACQUIRE);
 	bool external = surface->client != NULL;
+	/*
+	 * A program's own memory has no seed to say it was written: its lines are cleaned at its first job and then at
+	 * most every kExternalCleanNs (a picture CoreAnimation wraps is written once, before it is wrapped; the rare one
+	 * drawn into again shows within 50 ms) -- not the whole of it before every job (the wallpaper is 11 MB).
+	 */
+	if (external && b->cleaned != 0) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - b->cleaned, &ns);
+		if (ns < kExternalCleanNs) {
+			__atomic_fetch_add(&cacheSkippedCalls, 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&cacheSkippedBytes, surface->info.allocSize, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	if (external) {
+		b->cleaned = mach_absolute_time();
+	}
 	if (!mali_cpu_cache_needs_clean(&b->cpuCache, before, external)) {
 		__atomic_fetch_add(&cacheSkippedCalls, 1, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&cacheSkippedBytes, surface->info.allocSize, __ATOMIC_RELAXED);
@@ -388,14 +411,18 @@ class HakiosMaliUserClient : public IOUserClient
 
 	struct mali_buffer *    fBuffers;               /* handle n is fBuffers[n - 1] */
 	uint32_t                fNextBuffer;
+	uint32_t                fClosing[256], fClosingCount;   /* handles closed, not yet freed (closeBuffer) */
+	void closeBuffer(struct mali_buffer * b);
+	void sweepClosing(void);
 	uint32_t                fSubmits, fFailed, fRequests;
 
 	struct mali_buffer * buffer(uint32_t handle);
 	void freeBuffer(struct mali_buffer * b);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
 	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
-	    uint32_t flags);
+	    uint32_t flags, uint64_t lead = 0);
 	IOReturn surfaceBuffer(struct mali_surface * request);
+	IOReturn clientBuffer(MiniIOSurface * s, struct mali_surface * request);
 
 public:
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
@@ -404,6 +431,10 @@ public:
 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+	IOReturn method(uint32_t selector, IOExternalMethodArguments * args);
+	virtual IOExternalTrap * getTargetAndTrapForIndex(IOService ** targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+	IOReturn trapCaps(void *, void *, void *, void *, void *, void *);
+	IOReturn trapCall(void * selector, void * data, void * size, void *, void *, void *);
 };
 
 OSDefineMetaClassAndStructors(HakiosMaliUserClient, IOUserClient);
@@ -424,10 +455,46 @@ HakiosMaliUserClient::start(IOService * provider)
 struct mali_buffer *
 HakiosMaliUserClient::buffer(uint32_t handle)
 {
-	if (handle == 0 || handle > MALI_BUFFERS || fBuffers[handle - 1].memory == NULL) {
+	if (handle == 0 || handle > MALI_BUFFERS || fBuffers[handle - 1].memory == NULL || fBuffers[handle - 1].closing) {
 		return NULL;
 	}
 	return &fBuffers[handle - 1];
+}
+
+/*
+ * A buffer the program closes (DRM_IOCTL_GEM_CLOSE). Freeing it waits for the last job that has it; the program closed it
+ * after handing that job on and does not want to wait (run 2026-11-27zc: 937 us a close on average, 692 ms of the drawing
+ * thread's time in a run). So one a job still has is only marked closing -- no handle finds it, its memory and GPU
+ * addresses stay until the job is done -- and freed by sweepClosing() at the next request once it is; with no room left
+ * in the list it is freed here, waiting, as before. With the lock held.
+ */
+void
+HakiosMaliUserClient::closeBuffer(struct mali_buffer * b)
+{
+	if (b->last_seq != 0 && !hakios_mali_wait(b->last_seq, 0) && fClosingCount < sizeof(fClosing) / sizeof(fClosing[0])) {
+		b->closing = true;
+		fClosing[fClosingCount++] = (uint32_t) (b - fBuffers);
+		return;
+	}
+	freeBuffer(b);
+}
+
+/* The closed buffers whose jobs are done, freed (with the lock held). */
+void
+HakiosMaliUserClient::sweepClosing(void)
+{
+	for (uint32_t i = 0; i < fClosingCount;) {
+		struct mali_buffer * b = &fBuffers[fClosing[i]];
+
+		if (b->memory == NULL || !b->closing) {
+			fClosing[i] = fClosing[--fClosingCount];        /* (freed meanwhile: clientClose) */
+		} else if (hakios_mali_wait(b->last_seq, 0)) {
+			freeBuffer(b);
+			fClosing[i] = fClosing[--fClosingCount];
+		} else {
+			i++;
+		}
+	}
 }
 
 /* With the lock held. */
@@ -455,7 +522,7 @@ HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
  */
 struct mali_buffer *
 HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
-    uint32_t flags)
+    uint32_t flags, uint64_t lead)
 {
 	struct mali_buffer * b = NULL;
 	bool mapped = true;
@@ -475,13 +542,54 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 		return NULL;
 	}
 	b->address = hakios_mali_address(size, !(flags & PANFROST_BO_NOEXEC));
-	/* every 4 KB of it: the GPU's pages, a quarter of the kernel's 16 KB ones */
-	for (uint64_t offset = 0; offset < size && mapped && b->address != 0; offset += 4096) {
-		IOByteCount length = 0;
-		addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+	/*
+	 * every 4 KB of it: the GPU's pages, a quarter of the kernel's 16 KB ones. Their physical addresses first, a
+	 * physically contiguous segment at a time (getPhysicalSegment's length), then all entered under one hold of the
+	 * lock (hakios_mali_map_pages); one page at a time if there is no room for the list.
+	 */
+	uint64_t pages = (size + 4095) / 4096;
+	uint64_t * phys_list = b->address != 0 ? (uint64_t *) IOMallocData((vm_size_t) (pages * sizeof(uint64_t))) : NULL;
 
-		/* (hakios_mali_map() takes only memory the kernel manages: pmap_valid_address()) */
-		mapped = phys != 0 && hakios_mali_map(b->address + offset, phys);
+	if (phys_list != NULL && lead != 0) {
+		/*
+		 * memory that begins `lead` bytes into a 4 KB page (a program's own, surface->client): the GPU's page n is the
+		 * one holding the descriptor's byte n * 4096 - lead (byte 0 for the first), each page looked up on its own
+		 */
+		for (uint64_t n = 0; n < pages && mapped; n++) {
+			IOByteCount length = 0;
+			addr64_t phys = memory->getPhysicalSegment(n == 0 ? 0 : n * 4096 - lead, &length, kIOMemoryMapperNone);
+
+			mapped = phys != 0 && length != 0;
+			phys_list[n] = phys & ~4095ULL;
+		}
+		mapped = mapped && hakios_mali_map_pages(b->address, phys_list, pages);
+		IOFreeData(phys_list, (vm_size_t) (pages * sizeof(uint64_t)));
+	} else if (phys_list != NULL) {
+		uint64_t n = 0;
+
+		while (n < pages && mapped) {
+			IOByteCount length = 0;
+			addr64_t phys = memory->getPhysicalSegment(from + n * 4096, &length, kIOMemoryMapperNone);
+
+			if (phys == 0 || length == 0) {
+				mapped = false;
+				break;
+			}
+			for (IOByteCount at = 0; at < length && n < pages; at += 4096) {
+				phys_list[n++] = phys + at;
+			}
+		}
+		/* (hakios_mali_map_pages() takes only memory the kernel manages: pmap_valid_address()) */
+		mapped = mapped && hakios_mali_map_pages(b->address, phys_list, pages);
+		IOFreeData(phys_list, (vm_size_t) (pages * sizeof(uint64_t)));
+	} else {
+		for (uint64_t offset = 0; offset < size && mapped && b->address != 0; offset += 4096) {
+			IOByteCount length = 0;
+			addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+
+			/* (hakios_mali_map() takes only memory the kernel manages: pmap_valid_address()) */
+			mapped = phys != 0 && hakios_mali_map(b->address + offset, phys);
+		}
 	}
 	if (b->address == 0 || !mapped) {
 		if (b->address != 0) {
@@ -534,6 +642,56 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
  * a buffer of this client's already is that buffer again. Asked only to describe (kMaliDescribe), no buffer is made. As
  * HakiosGPU's.
  */
+/*
+ * A program's own memory with a surface around it (MiniIOSurface's methodWrapClientImage: CoreAnimation's pictures, a
+ * CGImage's pixels), held by MiniIOSurface (s->client, prepared) for as long as the surface is: made a buffer of in
+ * place, its first and last 4 KB pages whole (the pixels begin `lead` bytes into the first; the offset the library is
+ * told counts them). These were copied into a texture of the library's own and that copy added up every few frames
+ * to see whether the program had drawn into it (eagl.c surface_changed(): 7% of the drawing thread). With the lock
+ * held; `s` is the caller's hold, kept by the buffer.
+ */
+IOReturn
+HakiosMaliUserClient::clientBuffer(MiniIOSurface * s, struct mali_surface * request)
+{
+	struct mali_buffer * b = NULL;
+	uint64_t lead = s->clientAddress & 4095, length = s->client->getLength(), size = (lead + length + 4095) & ~4095ULL;
+
+	if (length == 0 || size > MALI_BUFFER_MAX || s->info.planeCount != 0) {
+		MiniIOSurfaceDrop(s);
+		return kIOReturnUnsupported;
+	}
+	request->size = size;
+	request->offset = s->info.offset + lead;
+	request->rowBytes = s->info.bytesPerRow;
+	request->width = s->info.width;
+	request->height = s->info.height;
+	request->pixelFormat = s->info.pixelFormat;
+	request->planes = s->info.planeCount;
+	if (request->handle == kMaliDescribe) {
+		request->handle = 0;
+		MiniIOSurfaceDrop(s);
+		return kIOReturnSuccess;
+	}
+	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
+		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
+			request->handle = i + 1;
+			MiniIOSurfaceDrop(s);
+			return kIOReturnSuccess;
+		}
+	}
+	b = newBuffer(s->client, 0, size, &request->handle, PANFROST_BO_NOEXEC, lead);
+	if (b == NULL) {
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
+	s->client->retain();
+	b->memory = s->client;
+	b->surface = s;
+	hakios_mali_tag(b->address, 2, s->info.width, s->info.height, s->info.bytesPerRow, s->info.pixelFormat,
+	    (uint32_t) request->offset);
+	return kIOReturnSuccess;
+}
+
 IOReturn
 HakiosMaliUserClient::surfaceBuffer(struct mali_surface * request)
 {
@@ -545,9 +703,8 @@ HakiosMaliUserClient::surfaceBuffer(struct mali_surface * request)
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}
-	if (s->client != NULL) {                /* a program's own memory with a surface around it: not whole pages */
-		MiniIOSurfaceDrop(s);
-		return kIOReturnUnsupported;
+	if (s->client != NULL) {
+		return clientBuffer(s, request);
 	}
 	size = round_page_64(s->info.allocSize);
 	/* (fb_zc: the pixels are the scan-out pool's, not the pages after the shared state) */
@@ -606,6 +763,7 @@ HakiosMaliUserClient::clientClose(void)
 			freeBuffer(&fBuffers[i]);
 		}
 	}
+	fClosingCount = 0;
 	IOLockUnlock(gMaliLock);
 	if (fSubmits != 0) {
 		IOLog("HakiosMali: a client goes after %u job chains, %u of them unfinished\n", fSubmits, fFailed);
@@ -643,9 +801,137 @@ HakiosMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, I
 	return ret;
 }
 
+/*
+ * What the programs ask of the GPU's driver, a second at a time: how many of each request and how long the driver took
+ * over them (from the call's arrival here to its answer, the waits included), for the framebuffer's report once a second
+ * (MiniIOMobileFramebuffer.cpp fps_log: "gpu calls:"). Which of them a frame's processor time goes into.
+ */
+static volatile uint32_t gCallCount[128];
+static volatile uint64_t gCallNs[128];
+
+extern "C" int hakios_mali_calls_second(char * line, unsigned long size);
+extern "C" int
+hakios_mali_calls_second(char * line, unsigned long size)
+{
+	static const struct { uint32_t selector; const char * name; } names[] = {
+		{ kPanfrostSubmit, "submit" }, { kPanfrostWaitBO, "wait_bo" }, { kPanfrostCreateBO, "create_bo" },
+		{ kPanfrostMmapBO, "mmap_bo" }, { kPanfrostGetParam, "get_param" }, { kPanfrostGetBOOffset, "bo_offset" },
+		{ kPanfrostMadvise, "madvise" }, { kDrmGemClose, "gem_close" }, { kHakiosMaliSurfaceSeq, "surface_seq" },
+		{ kHakiosMaliWait, "wait_seq" }, { kHakiosMaliSurface, "surface" }, { kHakiosMaliShow, "show" },
+	};
+	int at = snprintf(line, size, "gpu calls:");
+	bool any = false;
+
+	for (uint32_t s = 0; s < 128; s++) {
+		uint32_t n = __atomic_exchange_n(&gCallCount[s], 0, __ATOMIC_RELAXED);
+		uint64_t ns = __atomic_exchange_n(&gCallNs[s], 0, __ATOMIC_RELAXED);
+		const char * name = NULL;
+
+		if (n == 0) {
+			continue;
+		}
+		any = true;
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			if (names[i].selector == s) {
+				name = names[i].name;
+			}
+		}
+		if (at < (int) size - 1) {
+			at += name != NULL ? snprintf(line + at, size - (size_t) at, " %s %u (%llu us, %llu each)", name, n, ns / 1000,
+			    ns / 1000 / n) : snprintf(line + at, size - (size_t) at, " %#x %u (%llu us, %llu each)", s, n, ns / 1000,
+			    ns / 1000 / n);
+		}
+	}
+	if (at < (int) size - 1) {
+		snprintf(line + at, size - (size_t) at, "\n");
+	}
+	return any;
+}
+
 IOReturn
 HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
-    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
+    __unused IOExternalMethodDispatch * dispatch, __unused OSObject * target, __unused void * reference)
+{
+	uint64_t began = mach_absolute_time(), ns;
+	IOReturn ret = method(selector, args);
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	if (selector < 128) {
+		__atomic_add_fetch(&gCallCount[selector], 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&gCallNs[selector], ns, __ATOMIC_RELAXED);
+	}
+	return ret;
+}
+
+/*
+ * The fast way in (tools/mesa/hakios-drm/hakios.drm.c call()): IOConnectTrap6 instead of IOConnectCallStructMethod.
+ * A request through the message path is a Mach message both ways, MIG's packing and IOKit's lookup of the method on
+ * top of the driver's own work: on the Galaxy S10 the drawing thread spent about a quarter of its processor time in
+ * mach_msg2_trap for ~2700 requests a second (submit 14 us, wait_bo 0 us of the driver's own). A trap is one system
+ * call: the request's structure (the same one, at most kTrapBytes) is copied in, handed to the same externalMethod()
+ * -- the counting and every check the same -- and copied back out, as the message path does.
+ *   trap 0  HFT2 if this kernel has it (nothing else done)
+ *   trap 2  (selector, user address of the structure, its size): the request, its IOReturn
+ */
+#define kHakiosMaliTrapABI      0x48465432u     /* "HFT2" */
+#define kHakiosMaliTrapCaps     0
+#define kHakiosMaliTrapCall     2
+#define kTrapBytes              512
+
+IOExternalTrap *
+HakiosMaliUserClient::getTargetAndTrapForIndex(IOService ** targetP, UInt32 index)
+{
+	static IOExternalTrap traps[] = {
+		{ NULL, (IOTrap) &HakiosMaliUserClient::trapCaps },
+		{ NULL, NULL },
+		{ NULL, (IOTrap) &HakiosMaliUserClient::trapCall },
+	};
+
+	if (index >= sizeof(traps) / sizeof(traps[0]) || traps[index].func == NULL) {
+		return NULL;
+	}
+	*targetP = this;
+	return &traps[index];
+}
+
+IOReturn
+HakiosMaliUserClient::trapCaps(void *, void *, void *, void *, void *, void *)
+{
+	return (IOReturn) kHakiosMaliTrapABI;
+}
+
+IOReturn
+HakiosMaliUserClient::trapCall(void * selector, void * data, void * size, void *, void *, void *)
+{
+	uint64_t buf[kTrapBytes / sizeof(uint64_t)];
+	size_t bytes = (size_t) (uintptr_t) size;
+	IOExternalMethodArguments args;
+	IOReturn ret;
+
+	if (bytes == 0 || bytes > sizeof(buf) || (uintptr_t) selector >= 128) {
+		return kIOReturnBadArgument;
+	}
+	if (copyin((user_addr_t) (uintptr_t) data, buf, bytes) != 0) {
+		return kIOReturnBadArgument;
+	}
+	bzero(&args, sizeof(args));
+	args.version = kIOExternalMethodArgumentsCurrentVersion;
+	args.selector = (uint32_t) (uintptr_t) selector;
+	args.structureInput = buf;
+	args.structureInputSize = (uint32_t) bytes;
+	args.structureOutput = buf;
+	args.structureOutputSize = (uint32_t) bytes;
+	ret = externalMethod((uint32_t) (uintptr_t) selector, &args, NULL, NULL, NULL);
+	if (args.structureOutputSize != 0 &&
+	    copyout(buf, (user_addr_t) (uintptr_t) data, args.structureOutputSize < bytes ? args.structureOutputSize : bytes) != 0 &&
+	    ret == kIOReturnSuccess) {
+		ret = kIOReturnBadArgument;
+	}
+	return ret;
+}
+
+IOReturn
+HakiosMaliUserClient::method(uint32_t selector, IOExternalMethodArguments * args)
 {
 	union {
 		struct drm_gem_close close;
@@ -706,6 +992,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		return ret;
 	}
 	IOLockLock(gMaliLock);
+	if (fClosingCount != 0) {
+		sweepClosing();
+	}
 	if (fRequests++ < 32) {                 /* the first ones a client makes, for following it from the log */
 		IOLog("HakiosMali: request %#x, %zu bytes\n", selector, size);
 	}
@@ -825,7 +1114,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	case kDrmGemClose:
 		b = buffer(r.close.handle);
 		if (b != NULL) {
-			freeBuffer(b);
+			closeBuffer(b);
 		} else {
 			ret = kIOReturnNotFound;
 		}

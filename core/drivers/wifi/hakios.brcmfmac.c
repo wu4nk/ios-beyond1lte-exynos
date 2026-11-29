@@ -156,7 +156,7 @@ static bool module_read;
 void
 lx_os_radio_identity(const unsigned char *cis, unsigned long length, unsigned chip, unsigned revision)
 {
-	const char *tag = revision >= 5 ? "b2" : "b0";
+	const char *tag = chip == 0x4375 ? "b1" : revision >= 5 ? "b2" : "b0";      /* (0x4375: the S10's B1) */
 	char bytes[3 * 16 + 1] = "";
 	int found = bcm4361_cis_parse(cis, (size_t)length, &module);
 
@@ -234,12 +234,13 @@ bcmdhd_wifi_file(const char *last, uint64_t *size, char *used, size_t room, cons
 {
 	static const char *const nvrams_b2[] = { "nvram.txt_r02a_b2", "nvram.txt_r02b_b2", "nvram.txt_murata_r041_b2", "nvram.txt_b2" };
 	static const char *const nvrams_b0[] = { "nvram.txt_b0", "nvram.txt_r01i_b0" };
+	static const char *const nvrams_b1[] = { "nvram.txt_1rh_es43_b1", "nvram.txt_CS01_semco_b1", "nvram.txt_b1" };
 	char rev[3] = "";
 	const char *suffix;
 	const uint8_t *data;
 
 	/* only brcmfmac's own names for this chip: brcmfmac4361b2-pcie.bin and so on (a board's own name is not mapped) */
-	if (strncmp(last, "brcmfmac4361", 12) != 0 || last[12] == 0 || last[13] == 0 || strncmp(last + 14, "-pcie.", 6) != 0) {
+	if ((strncmp(last, "brcmfmac4361", 12) != 0 && strncmp(last, "brcmfmac4375", 12) != 0) || last[12] == 0 || last[13] == 0 || strncmp(last + 14, "-pcie.", 6) != 0) {
 		return NULL;
 	}
 	rev[0] = last[12];
@@ -255,8 +256,9 @@ bcmdhd_wifi_file(const char *last, uint64_t *size, char *used, size_t room, cons
 		return radio_file(used, size, from);
 	}
 	if (strcmp(suffix, "txt") == 0) {
-		const char *const *list = strcmp(rev, "b2") == 0 ? nvrams_b2 : nvrams_b0;
-		unsigned count = strcmp(rev, "b2") == 0 ? sizeof(nvrams_b2) / sizeof(nvrams_b2[0]) : sizeof(nvrams_b0) / sizeof(nvrams_b0[0]);
+		const char *const *list = strcmp(rev, "b2") == 0 ? nvrams_b2 : strcmp(rev, "b1") == 0 ? nvrams_b1 : nvrams_b0;
+		unsigned count = strcmp(rev, "b2") == 0 ? sizeof(nvrams_b2) / sizeof(nvrams_b2[0]) :
+		    strcmp(rev, "b1") == 0 ? sizeof(nvrams_b1) / sizeof(nvrams_b1[0]) : sizeof(nvrams_b0) / sizeof(nvrams_b0[0]);
 
 		if (PE_parse_boot_arg_str("wifi_nvram", used, (int)room) && used[0] != 0) {
 			say("brcmfmac: the NVRAM is %s (boot-arg wifi_nvram)\n", used);
@@ -273,7 +275,7 @@ bcmdhd_wifi_file(const char *last, uint64_t *size, char *used, size_t room, cons
 		for (unsigned i = 0; i < count; i++) {
 			snprintf(used, room, "%s", list[i]);
 			if ((data = radio_file(used, size, from)) != NULL) {
-				say("brcmfmac: the NVRAM is %s: A GUESS, the first of the S9's there (the chip's OTP did not say which "
+				say("brcmfmac: the NVRAM is %s: A GUESS, the first of this chip's there (the chip's OTP did not say which "
 				    "module it is); wifi_nvram=<name> chooses another\n", used);
 				return data;
 			}

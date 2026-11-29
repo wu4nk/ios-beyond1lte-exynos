@@ -26,6 +26,13 @@
  * The mapping: the iPhone X, whose user space runs here, has a side button and two volume keys. Power is the
  * side button (HAKIOS_BUTTON_LOCK); Bixby, where the iPhone has nothing, is the home button (HAKIOS_BUTTON_HOME),
  * which is a way home while there is no touch screen.
+ *
+ * The Galaxy S10 (beyond1lte, Exynos 9820): the same four keys on the same pins of its ALIVE block, which is at
+ * 0x15850000 there and has no leading bank: gpa0 at +0x000 (DAT 0x15850004: volume up bit 3, volume down bit 4, Bixby
+ * bit 6), gpa2 at +0x040 (DAT 0x15850044: power bit 4), active low (exynos-woa: Exynos9820.h EXYNOS_KEY_*_PIN and
+ * notes/d8-buttons-agent.md, read off the phone's device tree gpio_keys and seen working under Windows). On by itself
+ * there (loader_platform=beyond1lte; exynos_keys=0 turns it off), and its Bixby is the iPhone's ring/silent switch
+ * (HAKIOS_BUTTON_RINGER): a press turns silent mode on or off (userland/src/inject.c and inject_sb.c).
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -56,10 +63,14 @@ say(const char *format, ...)
 	return printf("%s", line);
 }
 
-#define ALIVE_PA        0x14050000UL    /* pinctrl@14050000: the ALIVE GPIO block */
+#ifndef HAKIOS_BUTTON_RINGER
+#define HAKIOS_BUTTON_RINGER   5       /* the ring/silent switch, as a press that turns it over (userland/src/hakios.input.h) */
+#endif
+
+/* the Exynos 9810's (the S9); exynos9820_keys() puts the 9820's (the S10) in their place */
+static vm_offset_t ALIVE_PA = 0x14050000UL;    /* pinctrl@14050000: the ALIVE GPIO block */
 #define ALIVE_SIZE      0x1000
-#define BANK_GPA0       0x020
-#define BANK_GPA2       0x060
+static uint32_t BANK_GPA0 = 0x020, BANK_GPA2 = 0x060;
 #define BANK_CON        0x00
 #define BANK_DAT        0x04
 
@@ -76,10 +87,10 @@ static struct key {
 	bool last;                      /* the previous look */
 	uint32_t presses;
 } keys[] = {
-	{ "power", BANK_GPA2, 4, HAKIOS_BUTTON_LOCK },
-	{ "volume-up", BANK_GPA0, 3, HAKIOS_BUTTON_VOLUME_UP },
-	{ "volume-down", BANK_GPA0, 4, HAKIOS_BUTTON_VOLUME_DOWN },
-	{ "bixby", BANK_GPA0, 6, HAKIOS_BUTTON_HOME },
+	{ "power", 1, 4, HAKIOS_BUTTON_LOCK },           /* (bank: 0 gpa0, 1 gpa2; made offsets in keys_thread) */
+	{ "volume-up", 0, 3, HAKIOS_BUTTON_VOLUME_UP },
+	{ "volume-down", 0, 4, HAKIOS_BUTTON_VOLUME_DOWN },
+	{ "bixby", 0, 6, HAKIOS_BUTTON_HOME },
 };
 #define NKEYS (sizeof(keys) / sizeof(keys[0]))
 
@@ -146,6 +157,9 @@ keys_thread(__unused void *arg, __unused wait_result_t wr)
 	gpa0 = rd(BANK_GPA0 + BANK_DAT);
 	gpa2 = rd(BANK_GPA2 + BANK_DAT);
 	for (unsigned i = 0; i < NKEYS; i++) {
+		keys[i].bank = keys[i].bank == 0 ? BANK_GPA0 : BANK_GPA2;
+	}
+	for (unsigned i = 0; i < NKEYS; i++) {
 		struct key *k = &keys[i];
 		uint32_t con = (rd(k->bank + BANK_CON) >> (4 * k->pin)) & 0xf;
 
@@ -156,7 +170,8 @@ keys_thread(__unused void *arg, __unused wait_result_t wr)
 		    con == 0 ? "input" : con == 0xf ? "interrupt" : "SOMETHING ELSE: not a key here, left alone",
 		    k->last ? "reads as held: believed once it has been seen released" : "released");
 	}
-	say("exynos_keys: watching every %u ms: power is the side button, Bixby the home button\n", POLL_MS);
+	say("exynos_keys: watching every %u ms (ALIVE at %#lx): power is the side button, Bixby %s\n", POLL_MS,
+	    (unsigned long)ALIVE_PA, keys[3].button == HAKIOS_BUTTON_RINGER ? "the ring/silent switch" : "the home button");
 	for (unsigned tick = 1;; tick++) {
 		keys_poll();
 		if (tick % MINUTE_TICKS == 0) {
@@ -173,8 +188,21 @@ hakios_exynos_keys_init(void)
 	uint32_t enabled = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("exynos_keys", &enabled, sizeof(enabled)) || enabled == 0) {
+	char platform[32] = "";
+	bool s10 = PE_parse_boot_argn("loader_platform", platform, sizeof(platform)) && strcmp(platform, "beyond1lte") == 0;
+
+	/* (the S10: on unless exynos_keys=0 -- its boot-args have no room left) */
+	if (!PE_parse_boot_argn("exynos_keys", &enabled, sizeof(enabled))) {
+		enabled = s10;
+	}
+	if (enabled == 0) {
 		return;
+	}
+	if (s10) {
+		ALIVE_PA = 0x15850000UL;
+		BANK_GPA0 = 0x000;
+		BANK_GPA2 = 0x040;
+		keys[3].button = HAKIOS_BUTTON_RINGER;
 	}
 	if (kernel_thread_start(keys_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

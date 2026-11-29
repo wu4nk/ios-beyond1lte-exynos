@@ -153,11 +153,15 @@
  * state; what is ours (the steps, the jobs, the tables) has run only on the X6826B's G52.
  */
 #include <kern/clock.h>
+#include <kern/cpu_number.h>
+#include <machine/machine_routines.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.input.h>
 #include <sys/sysctl.h>
@@ -256,6 +260,31 @@ static uint32_t mali_pll = 1;                   /* mali_pll=0: PLL_G3D as the bo
 #define MALI_PHYS               0x17500000UL
 #define MALI_SIZE               0x5000
 #define MALI_G72                0x6221u         /* GPU_ID >> 16 */
+
+/*
+ * The Galaxy S10 (beyond1lte, Exynos 9820) and its Mali-G76 MP12: the loader's platform "beyond1lte" (/arm-io's device_type).
+ * Every address is a VERIFIED or SOURCE-ONLY one of the exynos-woa port's Exynos9820.h (github.com/wu4nk/exynos-woa,
+ * branch beyond1lte-port), where the same GPU already runs Windows' desktop:
+ *   registers     mali@18500000, 0x5000 bytes; GPU_ID 0x72110000 read on this phone (architecture 7.2, product 1: the G76),
+ *                 SHADER_PRESENT 0x00770077 (12 cores)
+ *   power         the PMU at 0x15860000: EMBEDDED_G3D_STATUS +0x2104 and G3D_STATUS +0x2384, bit 0 each
+ *   clock         PLL_G3D in CMU_TOP (0x1A240000 + 0x140), not in CMU_G3D as on the 9810
+ * The beyond1lte UEFI (BEYOND0LTE_GPU_POWER_ON=1, GpuProbeDxe GpuPower.c) powers the domain on, has EL3 restore its DTZPC
+ * and asks ACPM for 260 MHz before the loader runs, and leaves it on: so on this phone steps 1 to 3 only read and check
+ * that, nothing of the supply, the clock or the domain is ever written here, and the clock governor stays off. A domain
+ * found off ends the steps: the GPU is not read (an access to a powered-off G3D is an SError).
+ */
+#define E9820_PMU_PHYS          0x15860000UL
+#define E9820_PMU_SIZE          0x3000
+#define E9820_EMB_G3D_STATUS    0x2104
+#define E9820_G3D_STATUS        0x2384
+#define E9820_CMU_TOP_PHYS      0x1A240000UL
+#define E9820_PLL_G3D_CON0      0x140
+#define E9820_MALI_PHYS         0x18500000UL
+#define MALI_G76                0x7211u         /* GPU_ID >> 16 */
+static bool exynos9820;                         /* the loader's platform is beyond1lte */
+static uint32_t s10_khz;                        /* mali_khz=: the G3D's rate asked of the APM on the S10 (0: the UEFI's) */
+static vm_offset_t cmu_top;
 
 SYSCTL_DECL(_kern_hakios);              /* the node is drivers/core/hakios.platform.c's */
 
@@ -523,6 +552,18 @@ gpu_reset(void)
 	}
 	wr(mali, GPU_INT_CLEAR, 0xffffffffu);
 	wr(mali, COHERENCY_ENABLE, COHERENCY_NONE);
+	if (exynos9820) {
+		/*
+		 * Linux panfrost's quirks for a G76 (panfrost_gpu_init_quirks: hw_features_g76 has TLS_HASHING and
+		 * IDVS_GROUP_SIZE, hw_issues_g76 nothing): SHADER_CONFIG = SC_TLS_HASH_ENABLE (bit 17), TILER_CONFIG as read,
+		 * JM_CONFIG = the default IDVS group size (0xF << 16); L2_MMU_CONFIG not written. The same three writes the
+		 * exynos-woa Windows driver makes on this phone's G76 (drivers/MaliG76Wddm/maligpu.c), where it renders.
+		 */
+		wr(mali, GPU_SHADER_CONFIG, 1u << 17);
+		wr(mali, GPU_TILER_CONFIG, rd(mali, GPU_TILER_CONFIG));
+		wr(mali, GPU_JM_CONFIG, 0xfu << 16);
+		return true;
+	}
 	wr(mali, GPU_L2_MMU_CONFIG, rd(mali, GPU_L2_MMU_CONFIG) & ~L2_MMU_LIMIT_EXTERNAL);
 	return true;
 }
@@ -728,16 +769,73 @@ pt_below(uint64_t *entry)
 	return table;
 }
 
+/*
+ * gpu_panel=1 (MiniIOMobileFramebuffer.cpp, patch 1515): the panel's own framebuffer, which the GPU draws the shown
+ * frames into, scaled. The firmware's memory, not the kernel's, and the one range of that kind the GPU is given.
+ */
+extern int hakios_fb_panel_buffer(unsigned index, uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *rowbytes);
+
+static bool
+panel_holds(uint64_t phys)
+{
+	for (unsigned index = 0; index < 3; index++) {
+		uint64_t base = 0;
+		uint32_t width = 0, height = 0, rowbytes = 0;
+
+		if (hakios_fb_panel_buffer(index, &base, &width, &height, &rowbytes) == 0 && phys >= base &&
+		    phys < base + (((uint64_t)rowbytes * height + 16383) & ~16383ull)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Entries written but not yet pushed out of the cache, for a run of pages entered at once (map_pages): the span of one
+ * bottom table's entries, pushed out in one go when the run moves to another table or ends -- one clean of up to 4 KB
+ * instead of one clean and barrier per entry (a 17 MB buffer: 4352 of them).
+ */
+static uint64_t *pending_first, *pending_last;
+
+static void
+pending_push(void)
+{
+	if (pending_first != NULL) {
+		FlushPoC_DcacheRegion((vm_offset_t)pending_first, (vm_size_t)((pending_last - pending_first + 1) * sizeof(uint64_t)));
+		pending_first = pending_last = NULL;
+	}
+}
+
+static void
+pending_add(uint64_t *entry)
+{
+	if (pending_first != NULL && entry == pending_last + 1 &&
+	    ((uintptr_t)entry & ~(uintptr_t)4095) == ((uintptr_t)pending_first & ~(uintptr_t)4095)) {
+		pending_last = entry;
+		return;
+	}
+	pending_push();
+	pending_first = pending_last = entry;
+}
+
+static bool map_page_deferred(uint64_t gpu, uint64_t phys, bool defer);
+
 /* One 4 KB page of physical memory at GPU address `gpu` (with the lock held, or before anyone else runs). */
 static bool
 map_page(uint64_t gpu, uint64_t phys)
+{
+	return map_page_deferred(gpu, phys, false);
+}
+
+static bool
+map_page_deferred(uint64_t gpu, uint64_t phys, bool defer)
 {
 	uint64_t *middle, *bottom, *entry;
 
 	if (gpu >= (1ull << GPU_VA_BITS)) {
 		return false;
 	}
-	if (phys == 0 || (!pmap_valid_address(phys) && !hakios_scanout_carved(phys))) {
+	if (phys == 0 || (!pmap_valid_address(phys) && !hakios_scanout_carved(phys) && !panel_holds(phys))) {
 		/*
 		 * the GPU is given memory the kernel manages, and nothing else (a register block, memory of the firmware's) --
 		 * but for the scan-out pool of the DPU driver (fb_zc: the display surfaces the window server draws into)
@@ -764,7 +862,11 @@ map_page(uint64_t gpu, uint64_t phys)
 	}
 	entry = &bottom[(gpu >> 12) & 511];
 	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
-	FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
+	if (defer) {
+		pending_add(entry);
+	} else {
+		FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
+	}
 	return true;
 }
 
@@ -787,8 +889,9 @@ unmap_pages(uint64_t gpu, uint64_t size)
 		}
 		entry = &table[(at >> 12) & 511];
 		*entry = 0;
-		FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
+		pending_add(entry);
 	}
+	pending_push();
 }
 
 /* ---- the Exynos 9810's side: the supply, the clock, power, the TrustZone protection controller ---- */
@@ -1016,9 +1119,37 @@ clocks:
 
 /* 1: what the boot has left, read only; not the GPU itself. */
 static bool
+step_look_9820(void)
+{
+	uint32_t emb, g3d, con0;
+
+	say("mali: 1: Exynos 9820 (Galaxy S10): mapping the PMU (%#lx), CMU_TOP (%#lx) and the GPU (%#lx); nothing is written "
+	    "in this step\n", E9820_PMU_PHYS, E9820_CMU_TOP_PHYS, E9820_MALI_PHYS);
+	pmu = ml_io_map(E9820_PMU_PHYS, E9820_PMU_SIZE);
+	cmu_top = ml_io_map(E9820_CMU_TOP_PHYS, 0x1000);
+	mali = ml_io_map(E9820_MALI_PHYS, MALI_SIZE);
+	if (pmu == 0 || cmu_top == 0 || mali == 0) {
+		say("mali: 1: cannot map them\n");
+		return false;
+	}
+	emb = rd(pmu, E9820_EMB_G3D_STATUS);
+	g3d = rd(pmu, E9820_G3D_STATUS);
+	con0 = rd(cmu_top, E9820_PLL_G3D_CON0);
+	say("mali: 1: EMBEDDED_G3D_STATUS %#x, G3D_STATUS %#x: the domain is %s; PLL_G3D_CON0 %#x (%s, M %u P %u S %u: %u MHz)\n",
+	    emb, g3d, (emb & 1) && (g3d & 1) ? "on" : "OFF", con0, (con0 & (PLL_ENABLE | PLL_STABLE)) == (PLL_ENABLE | PLL_STABLE) ?
+	    "running" : "NOT running", (con0 >> 16) & 0x3ff, (con0 >> 8) & 0x3f, con0 & 7,
+	    ((con0 >> 8) & 0x3f) != 0 ? (uint32_t)(26ull * ((con0 >> 16) & 0x3ff) / ((con0 >> 8) & 0x3f) >> (con0 & 7)) : 0);
+	return true;
+}
+
+static bool
 step_look(void)
 {
 	uint32_t status;
+
+	if (exynos9820) {
+		return step_look_9820();
+	}
 
 	say("mali: 1: mapping the PMU (%#lx), CMU_G3D (%#lx) and the GPU (%#lx); nothing is written in this step\n", PMU_PHYS,
 	    CMU_G3D_PHYS, MALI_PHYS);
@@ -1049,12 +1180,502 @@ step_look(void)
 	return true;
 }
 
+/*
+ * Boot-arg s10_dvfs=D:kHz,D:kHz,... (the Galaxy S10): rates asked of the APM for its other DVFS domains, as the
+ * exynos-woa port asks them from its UEFI and its governor (notes/m15-perf.md: FREQ_REQ on channel 0, the APM sets
+ * each level's voltage itself): 1 INT, 2 the A55s (cpu0-3), 3 the A75s (cpu4-5). Only these, and only a rate of the
+ * phone's own ladders (TWRP's sysfs), within their range; anything else is said and left.
+ */
+/*
+ * this processor's speed: 20 million dependent adds, ten to a turn of the loop, in MHz. One add a turn, as it was, read
+ * an A55 at half its rate (974 MHz at 1950: the in-order A55 issues two a cycle, and the add, the count, the compare and
+ * the branch of a turn took it two cycles) while the out-of-order A75 read whole; ten a turn are ten cycles on both.
+ */
+static uint32_t
+s10_cpu_mhz(unsigned *cpu)
+{
+	uint64_t t0, t1, ns, v = 1;
+	boolean_t on = ml_set_interrupts_enabled(FALSE);
+
+	*cpu = cpu_number();
+	t0 = mach_absolute_time();
+	for (uint32_t i = 0; i < 2000000; i++) {
+		__asm__ volatile ("add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
+		    "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1" : "+r" (v));
+	}
+	t1 = mach_absolute_time();
+	ml_set_interrupts_enabled(on);
+	absolutetime_to_nanoseconds(t1 - t0, &ns);
+	return ns ? (uint32_t)(20000000ULL * 1000 / ns) : 0;
+}
+
+static void
+s10_cpu_rates(void)
+{
+	static const struct { uint32_t domain, lowest, highest; const char *name; } domains[] = {
+		{ 1, 100000, 534000, "INT" }, { 2, 442000, 1950000, "the A55s" }, { 3, 507000, 2314000, "the A75s" },
+	};
+	char list[128] = "";
+	char *at = list;
+
+	unsigned cpu;
+	uint32_t mhz;
+
+	if (!PE_parse_boot_arg_str("s10_dvfs", list, sizeof(list)) || list[0] == 0) {
+		return;
+	}
+	mhz = s10_cpu_mhz(&cpu);
+	say("mali: 2: s10_dvfs: cpu %u runs at about %u MHz before\n", cpu, mhz);
+	while (*at != 0) {
+		uint32_t domain = (uint32_t)strtoul(at, &at, 10), khz = 0;
+		bool known = false;
+
+		if (*at == ':') {
+			khz = (uint32_t)strtoul(at + 1, &at, 10);
+		}
+		for (unsigned i = 0; i < sizeof(domains) / sizeof(domains[0]); i++) {
+			if (domains[i].domain == domain && khz >= domains[i].lowest && khz <= domains[i].highest) {
+				uint32_t cmd[4] = { domain, khz, 0, 0 };
+				int error = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+
+				if (error != 0) {
+					/* (the first DVFS request after the channel's setup is answered 1, an error, since mali_khz= went) */
+					cmd[0] = domain;
+					cmd[1] = khz;
+					cmd[2] = cmd[3] = 0;
+					delay(1000);
+					error = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+				}
+
+				say("mali: 2: s10_dvfs: %s (domain %u) at %u kHz: %s; the APM's answer %08x %08x %08x %08x\n",
+				    domains[i].name, domain, khz, error == 0 ? "asked" : "the request FAILED", cmd[0], cmd[1], cmd[2],
+				    cmd[3]);
+				known = true;
+			}
+		}
+		if (!known) {
+			say("mali: 2: s10_dvfs: domain %u at %u kHz: not one this asks for (1, 2, 3, in their ranges): left\n",
+			    domain, khz);
+		}
+		while (*at != 0 && *at != ',') {
+			at++;
+		}
+		if (*at == ',') {
+			at++;
+		}
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		delay(20000);
+		mhz = s10_cpu_mhz(&cpu);
+		say("mali: 2: s10_dvfs: cpu %u runs at about %u MHz %u ms after\n", cpu, mhz, 20 * (i + 1));
+	}
+}
+
+
+/*
+ * s10_probe=1: which request halves the A75s (runs 2026-11-27l..o). With the measuring thread bound to an A55 (cpu 0)
+ * and to an A75 (cpu 3) in turn, each rate asked for and both measured: the UEFI's, then A75 1794, A55 1456, A55 1950,
+ * A75 1898 .. 2314 a level at a time, then A75 1794 again; each request's answer from the APM said.
+ */
+
+static uint32_t
+s10_mhz_on(int cpu)
+{
+	void *processor = cpu_to_processor(cpu);
+	uint32_t mhz = 0;
+	unsigned on = ~0u;
+
+	if (processor == NULL) {
+		return 0;
+	}
+	thread_bind(processor);
+	thread_block(THREAD_CONTINUE_NULL);
+	mhz = s10_cpu_mhz(&on);
+	thread_bind(NULL);
+	thread_block(THREAD_CONTINUE_NULL);
+	return on == (unsigned)cpu ? mhz : 0;
+}
+
+static void
+s10_probe_step(const char *what, uint32_t domain, uint32_t khz)
+{
+	uint32_t cmd[4] = { domain, khz, 0, 0 };
+	int error = 0;
+
+	if (domain != 0) {
+		error = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+		delay(30000);
+	}
+	say("mali: s10_probe: %s: %s%08x %08x; the A55 (cpu 0) reads %u MHz, the A75 (cpu 3) %u MHz\n", what,
+	    domain == 0 ? "" : error ? "FAILED; " : "asked; ", cmd[0], cmd[1], s10_mhz_on(0), s10_mhz_on(3));
+}
+
+static void
+s10_probe(void)
+{
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("s10_probe", &on, sizeof(on)) || on == 0) {
+		return;
+	}
+	s10_probe_step("as the boot left them", 0, 0);
+	s10_probe_step("A75 1794000", 3, 1794000);
+	s10_probe_step("A55 1456000", 2, 1456000);
+	s10_probe_step("A55 1950000", 2, 1950000);
+	s10_probe_step("A55 1456000 again", 2, 1456000);
+	s10_probe_step("A75 1898000", 3, 1898000);
+	s10_probe_step("A75 2002000", 3, 2002000);
+	s10_probe_step("A75 2106000", 3, 2106000);
+	s10_probe_step("A75 2210000", 3, 2210000);
+	s10_probe_step("A75 2314000", 3, 2314000);
+	s10_probe_step("A75 1794000 again", 3, 1794000);
+	s10_probe_step("A75 1066000", 3, 1066000);
+	s10_probe_step("A75 1794000 from below", 3, 1794000);
+}
+
+/*
+ * The A75s at half the rate asked (runs 2026-11-27l..q: every run started from TWRP with the A55s asked for 1950000;
+ * none started from a power-off, nor with the A55s at 1456000): ways out, tried in turn, each measured on an A75 and
+ * said, the first that works kept. Defined below the levels; declared here for the governor's tick.
+ */
+static void s10_unhalve(uint32_t little, uint32_t mid, uint32_t mhz);
+void hakios_acpm_fvmap_dump(uint32_t index, int (*say)(const char *, ...));
+void hakios_s10_cmu_check(const char *when, bool undo, int (*say)(const char *, ...));
+static int s10_unhalved = -1;           /* the way that worked (its number), -2 none */
+
+/*
+ * s10_gov=1: the Galaxy S10's clocks by temperature, as exynos-woa's s10egov does under Windows (tools/phone/s10egov):
+ * every second the TMU's sensors read (TMU_TOP 0x10090000: BIG 6-10, MID 5, LITTLE 4; TMU_SUB 0x100A0000: G3D 1-4, 9;
+ * each code made degrees with its own fuses, TRIMINFO [8:0] at 25 C and [17:9] at 85 C, CURRENT_TEMP from +0x84), and
+ * the A55s', A75s' and G3D's rates asked of the APM by level: the highest while cool, a step down at each threshold
+ * (CPU 80, 84, 87, 90, 95 C; G3D 85, 90, 95 C), back up only 4 C below it. A read that fails or makes no sense: the safe
+ * rates (UEFI's for the G3D, 1456/1794 MHz). The TMU's own trip (115 C, armed by the boot loader) stays the last line.
+ * Nothing written but the APM's rate requests; the TMU is only read.
+ */
+#define S10_TMU_TOP     0x10090000ULL
+#define S10_TMU_SUB     0x100A0000ULL
+static vm_offset_t s10_tmu_top, s10_tmu_sub;
+static thread_call_t s10_gov_call;
+static int s10_cpu_level = -1, s10_gpu_level = -1;
+static volatile int32_t s10_g3d_mc = -273000, s10_cpu_mc = -273000;
+static unsigned s10_gov_ticks;
+
+/*
+ * The levels, the fastest first. s10_probe (run 2026-11-27p, after the phone was powered off) showed every rate taken
+ * as asked, the A75s up to 2313 MHz measured. The halved A75s of runs l..o were the APM's: a state it kept across
+ * restarts (not across a power-off), most likely its own thermal protection latched in run k, which ran all five cores
+ * flat out with nothing slowing them. So the steps down come early, well before the APM's own. The A55s: s10_cpu_mhz
+ * reads half their clock there (974 at 1950, 727 at 1456).
+ */
+static const struct { uint32_t little, mid; } s10_cpu_levels[] = {
+	{ 1950000, 2400000 }, { 1950000, 2314000 }, { 1950000, 2106000 }, { 1742000, 1794000 }, { 1456000, 1404000 },
+	{ 949000, 1066000 },
+};
+/*
+ * Tenths of a degree: level i+1 from here. b1v068 and before stepped down from 65 C (650, 700, 760, 830, 900): the A75s
+ * left 2400 MHz within a second of the boot and sat at 2106 or 1794 MHz for most of every run (76 C under an app's
+ * start), which is where the phone felt slow. Samsung's device tree has the CPUs' control trip at 83 C (power_allocator
+ * from 55 C, alerts 95..110, hot 115: exynos-woa notes/thermal-research.md), and exynos-woa's S10ePower first caps at 83
+ * C (MID/LITTLE): the first step comes at 80 C now, the last at 95, still 20 C under the TMU's own trip.
+ */
+static const int s10_cpu_up[] = { 800, 840, 870, 900, 950 };
+/*
+ * The memory's clock (MIF, ACPM domain 0) first, at its top, 2093000 kHz, and kept there: the A75s' rates need it
+ * (Samsung's mif-perf table: 2314000 and 2400000 want MIF >= 2093000; exynos-woa's S10ePower holds it there with the
+ * screen on), and TWRP (Android) leaves it low -- the A75s halved at every boot from TWRP (runs l..r), and everything
+ * that reads memory slower. A power-off gives the UEFI's, high: those boots were not halved.
+ */
+#define S10_MIF_KHZ     2093000
+static const uint32_t s10_gpu_levels[] = { 702000, 572000, 455000, 260000 };
+static const int s10_gpu_up[] = { 850, 900, 950 };       /* (Samsung's G3D control trip is 88 C; was 80, 87, 94) */
+#define S10_CPU_SAFE    3
+#define S10_GPU_SAFE    3
+/*
+ * b1v071 at the 80 C steps: the sensors jump by 4 to 8 C within the second a rate changes (the A75s' own heat), and the
+ * levels flapped every second (2314 <-> 2106 MHz, and once 2400 then 1794 the next second). Now the temperature a level
+ * is picked by is the sensors' average over the last seconds (half the new reading, half what it was), back up a level
+ * only 6 C under its threshold and after three seconds in a row of that, one level at a time; down at once. The TMU's
+ * own trip (115 C) does not wait for any of it.
+ */
+#define S10_HYST        60
+#define S10_UP_AFTER    3
+static int s10_cpu_avg = -9999, s10_g3d_avg = -9999, s10_cpu_calm, s10_gpu_calm;
+
+/* the hottest of the sensors in mask, tenths of a degree; -9999 if none could be read */
+static int
+s10_zone_max(vm_offset_t base, unsigned mask)
+{
+	int max = -9999;
+
+	for (unsigned sensor = 0; sensor < 11; sensor++) {
+		uint32_t trim = *(volatile uint32_t *)(base + 4 * sensor);
+		uint32_t word = *(volatile uint32_t *)(base + 0x84 + 4 * (sensor / 2));
+		int c25 = (int)(trim & 0x1ff), c85 = (int)((trim >> 9) & 0x1ff);
+		int code = (int)((word >> ((sensor & 1) ? 16 : 0)) & 0x1ff);
+
+		if (((mask >> sensor) & 1) == 0 || c85 <= c25) {
+			continue;
+		}
+		int t = 250 + (code - c25) * 600 / (c85 - c25);
+		max = t > max ? t : max;
+	}
+	return max;
+}
+
+static int
+s10_pick(int current, int temp, const int *up, int n, int *calm)
+{
+	int level = 0;
+
+	while (level < n && temp >= up[level]) {
+		level++;
+	}
+	if (current > level && temp > up[current - 1] - S10_HYST) {
+		level = current;        /* (a faster rate only once it has cooled by S10_HYST) */
+	}
+	if (level < current) {
+		/* faster: one level, after S10_UP_AFTER seconds in a row that wanted it */
+		if (++*calm < S10_UP_AFTER) {
+			return current;
+		}
+		*calm = 0;
+		return current - 1;
+	}
+	*calm = 0;
+	return level;
+}
+
+/* the sensors' reading made steady: half of it, half the average before (the first reading as it is) */
+static int
+s10_smooth(int *avg, int reading)
+{
+	*avg = *avg < -1000 ? reading : (*avg + reading) / 2;
+	return *avg;
+}
+
+static void
+s10_gov_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	int big = s10_zone_max(s10_tmu_top, 0x7c0), mid = s10_zone_max(s10_tmu_top, 0x20);
+	int little = s10_zone_max(s10_tmu_top, 0x10), g3d = s10_zone_max(s10_tmu_sub, 0x21e);
+	/*
+	 * The CPUs' temperature is the MID's and LITTLE's, the clusters that run: the BIG's sensors are the M4s', which this
+	 * port never starts (their heat is the others' spread to them), and they count 5 C less -- as exynos-woa's guard,
+	 * which reads only MID and LITTLE. (b1v068: BIG read the hottest, 76 C, and stepped the A75s down by itself.)
+	 */
+	int cpu = little > mid ? little : mid;
+	int cpu_level, gpu_level;
+	uint64_t deadline;
+
+	cpu = big - 50 > cpu ? big - 50 : cpu;
+	if (cpu < 0 || cpu > 1300 || g3d < 0 || g3d > 1300) {
+		cpu_level = S10_CPU_SAFE;
+		gpu_level = S10_GPU_SAFE;
+		if (s10_gov_ticks < 5 || s10_gov_ticks % 60 == 0) {
+			say("mali: s10_gov: the temperatures do not read right (cpu %d, g3d %d tenths of a degree): the safe rates\n",
+			    cpu, g3d);
+		}
+	} else {
+		cpu_level = s10_pick(s10_cpu_level < 0 ? 0 : s10_cpu_level, s10_smooth(&s10_cpu_avg, cpu), s10_cpu_up, 5,
+		    &s10_cpu_calm);
+		gpu_level = s10_pick(s10_gpu_level < 0 ? 0 : s10_gpu_level, s10_smooth(&s10_g3d_avg, g3d), s10_gpu_up, 3,
+		    &s10_gpu_calm);
+		s10_cpu_mc = cpu * 100;
+		s10_g3d_mc = g3d * 100;
+	}
+	if (cpu_level != s10_cpu_level) {
+		int e1 = hakios_acpm_dvfs_set(2, s10_cpu_levels[cpu_level].little);
+		int e2 = hakios_acpm_dvfs_set(3, s10_cpu_levels[cpu_level].mid);
+		unsigned on = 3;
+		delay(5000);
+		uint32_t mhz = s10_mhz_on(3);
+
+		say("mali: s10_gov: CPU level %d -> %d (A55s %u, A75s %u kHz) at %d.%d C, %d.%d on average (BIG %d, MID %d, "
+		    "LITTLE %d)%s; cpu %u now runs at about %u MHz\n", s10_cpu_level, cpu_level, s10_cpu_levels[cpu_level].little,
+		    s10_cpu_levels[cpu_level].mid, cpu / 10, cpu % 10, s10_cpu_avg / 10, s10_cpu_avg % 10, big / 10, mid / 10,
+		    little / 10,
+		    e1 || e2 ? ": the request FAILED" : "", on, mhz);
+		if (e1 == 0 && e2 == 0) {
+			s10_cpu_level = cpu_level;
+		}
+		if (s10_cpu_level < 0 || (mhz != 0 && mhz * 10 < s10_cpu_levels[cpu_level].mid / 1000 * 7 && s10_unhalved == -1)) {
+			say("mali: s10_gov: the A75s' clock registers at %u kHz asked, %u MHz measured:\n",
+			    s10_cpu_levels[cpu_level].mid, mhz);
+			hakios_acpm_fvmap_dump(3, say);
+			hakios_s10_cmu_check("after the request", false, say);
+		}
+		if (mhz != 0 && mhz * 10 < s10_cpu_levels[cpu_level].mid / 1000 * 7 && s10_unhalved != -2) {
+			s10_unhalve(s10_cpu_levels[cpu_level].little, s10_cpu_levels[cpu_level].mid, mhz);
+		}
+	}
+	if (gpu_level != s10_gpu_level) {
+		int e = hakios_acpm_dvfs_set(10, s10_gpu_levels[gpu_level]);
+
+		say("mali: s10_gov: G3D level %d -> %d (%u kHz) at %d.%d C%s\n", s10_gpu_level, gpu_level,
+		    s10_gpu_levels[gpu_level], g3d / 10, g3d % 10, e ? ": the request FAILED" : "");
+		if (e == 0) {
+			s10_gpu_level = gpu_level;
+		}
+	}
+	if (s10_gov_ticks++ % 30 == 0) {
+		say("mali: s10_gov: BIG %d.%d MID %d.%d LITTLE %d.%d G3D %d.%d C; CPU level %d, G3D level %d\n", big / 10,
+		    big % 10, mid / 10, mid % 10, little / 10, little % 10, g3d / 10, g3d % 10, s10_cpu_level, s10_gpu_level);
+	}
+	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(s10_gov_call, deadline);
+}
+
+static void
+s10_unhalve(uint32_t little, uint32_t mid, uint32_t mhz)
+{
+	static const char *const ways[] = {
+		"MIF 2093000 again, then the A75s", "the A55s to 1456000, then the A75s again", "the A75s down to 1066000 and back",
+		"both down (949000, 1066000), then the A55s 1456000 and the A75s", "the A75s 2106000 (the UEFI's), then the rate",
+	};
+	uint32_t want = mid / 1000;
+
+	say("mali: s10_gov: the A75s run at %u MHz, not %u: the APM has halved them; trying the ways out\n", mhz, want);
+	for (unsigned way = 0; way < sizeof(ways) / sizeof(ways[0]); way++) {
+		switch (way) {
+		case 0:
+			(void)hakios_acpm_dvfs_set(0, S10_MIF_KHZ);
+			delay(5000);
+			(void)hakios_acpm_dvfs_set(3, mid);
+			break;
+		case 1:
+			(void)hakios_acpm_dvfs_set(2, 1456000);
+			delay(5000);
+			(void)hakios_acpm_dvfs_set(3, mid);
+			break;
+		case 2:
+			(void)hakios_acpm_dvfs_set(3, 1066000);
+			delay(5000);
+			(void)hakios_acpm_dvfs_set(3, mid);
+			break;
+		case 3:
+			(void)hakios_acpm_dvfs_set(2, 949000);
+			(void)hakios_acpm_dvfs_set(3, 1066000);
+			delay(5000);
+			(void)hakios_acpm_dvfs_set(2, 1456000);
+			(void)hakios_acpm_dvfs_set(3, mid);
+			break;
+		case 4:
+			(void)hakios_acpm_dvfs_set(3, 2106000);
+			delay(5000);
+			(void)hakios_acpm_dvfs_set(3, mid);
+			break;
+		}
+		delay(10000);
+		mhz = s10_mhz_on(3);
+		uint32_t a55 = s10_mhz_on(0) * 2;
+		say("mali: s10_gov: way %u (%s): the A75s %u MHz, the A55s about %u\n", way, ways[way], mhz, a55);
+		if (mhz * 10 >= want * 9) {
+			s10_unhalved = (int)way;
+			if (way != 0 && way != 2 && way != 4 && little > 1456000) {
+				/* (the A55s left where that way put them: back up to the level's would halve the A75s again?) */
+				(void)hakios_acpm_dvfs_set(2, little);
+				delay(10000);
+				uint32_t again = s10_mhz_on(3);
+				say("mali: s10_gov: and the A55s back to %u kHz: the A75s %u MHz%s\n", little, again,
+				    again * 10 >= want * 9 ? "" : ": halved again, so the A55s stay at 1456000");
+				if (again * 10 < want * 9) {
+					(void)hakios_acpm_dvfs_set(2, 1456000);
+					delay(5000);
+					(void)hakios_acpm_dvfs_set(3, mid);
+				}
+			}
+			return;
+		}
+	}
+	s10_unhalved = -2;
+	say("mali: s10_gov: NO WAY OUT: the A75s stay at about %u MHz this run (a power-off clears it)\n", mhz);
+}
+
+static void
+s10_gov_start(void)
+{
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("s10_gov", &on, sizeof(on)) || on == 0 || s10_gov_call != NULL) {
+		return;
+	}
+	if (!hakios_acpm_init(say)) {
+		say("mali: s10_gov: no ACPM: off\n");
+		return;
+	}
+	s10_tmu_top = ml_io_map(S10_TMU_TOP, 0x1000);
+	s10_tmu_sub = ml_io_map(S10_TMU_SUB, 0x1000);
+	if (s10_tmu_top == 0 || s10_tmu_sub == 0) {
+		say("mali: s10_gov: the TMU cannot be mapped: off\n");
+		return;
+	}
+	s10_probe();
+	/* the A75s' clock registers as the boot left them (halved from TWRP, whole from a power-off: which differ?) */
+	say("mali: s10_gov: the A75s at %u MHz, the A55s at %u (measured) as the boot left them\n", s10_mhz_on(3),
+	    s10_mhz_on(0));
+	hakios_acpm_fvmap_dump(3, say);
+	hakios_s10_cmu_check("as the boot left it", true, say);
+	say("mali: s10_gov: the A75s at %u MHz after that\n", s10_mhz_on(3));
+	{
+		/* (the first DVFS request after the channel's setup may be answered 1: so twice if need be) */
+		uint32_t cmd[4] = { 0, S10_MIF_KHZ, 0, 0 };
+		int error = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+
+		if (error != 0) {
+			cmd[0] = 0;
+			cmd[1] = S10_MIF_KHZ;
+			cmd[2] = cmd[3] = 0;
+			delay(1000);
+			error = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+		}
+		delay(10000);
+		say("mali: s10_gov: MIF (domain 0) at %u kHz: %s, the APM's answer %08x %08x\n", S10_MIF_KHZ,
+		    error ? "the request FAILED" : "asked", cmd[0], cmd[1]);
+	}
+	s10_gov_call = thread_call_allocate_with_priority(s10_gov_tick, NULL, THREAD_CALL_PRIORITY_KERNEL);
+	say("mali: s10_gov: the clocks by temperature, every second (A55s 949..1950 MHz, A75s 1066..2400, G3D 260..702; MIF 2093)\n");
+	s10_gov_tick(NULL, NULL);
+}
+
 /* 2: the supply, the clock, power. */
 static bool
 step_power(void)
 {
 	const struct g3d_rate *rate = NULL;
-	uint32_t status = rd(pmu, PMU_G3D_STATUS) & G3D_ON;
+	uint32_t status;
+
+	if (exynos9820) {
+		if ((rd(pmu, E9820_EMB_G3D_STATUS) & 1) == 0 || (rd(pmu, E9820_G3D_STATUS) & 1) == 0) {
+			say("mali: 2: the G3D domain is off: the beyond1lte UEFI powers it on (BEYOND0LTE_GPU_POWER_ON=1, v0.2.6 "
+			    "and later); its power-on is not repeated here, and the GPU is not read\n");
+			return false;
+		}
+		say("mali: 2: the domain, its supply and its clock are the UEFI's (ACPM's 260 MHz): nothing written\n");
+		if (s10_khz != 0) {
+			/*
+			 * mali_khz=N: the rate asked of the APM as the UEFI asked for 260 MHz (ACPM DVFS FREQ_REQ {10, kHz, 0,
+			 * 0} on channel 0, Samsung's cal_dfs_set_rate(ACPM_DVFS_G3D)): the APM sets the voltage of the level
+			 * itself, from its own table. Asked before the GPU is read, as at the UEFI's.
+			 */
+			uint32_t before = 0, after = 0;
+			int error;
+
+			if (!hakios_acpm_init(say)) {
+				say("mali: 2: mali_khz=%u: no ACPM: the UEFI's rate kept\n", s10_khz);
+				return true;
+			}
+			(void)hakios_acpm_dvfs_get(10, &before);
+			error = hakios_acpm_dvfs_set(10, s10_khz);
+			delay(500);
+			(void)hakios_acpm_dvfs_get(10, &after);
+			say("mali: 2: mali_khz=%u: the APM's G3D rate %u kHz before, %s, %u kHz now\n", s10_khz, before,
+			    error == 0 ? "asked" : "the request FAILED", after);
+		}
+		s10_cpu_rates();
+		s10_gov_start();
+		return true;
+	}
+	status = rd(pmu, PMU_G3D_STATUS) & G3D_ON;
 
 	if (status != G3D_ON && status != 0) {
 		say("mali: 2: the domain is neither on nor off (status %#x): left alone\n", rd(pmu, PMU_G3D_STATUS));
@@ -1139,6 +1760,10 @@ step_dtzpc(void)
 {
 	uint64_t answer;
 
+	if (exynos9820) {
+		say("mali: 3: the UEFI restored the G3D's DTZPC after its own power-on (SMC 0x82000410, 0x18410204): nothing done\n");
+		return true;
+	}
 	if (!powered_here) {
 		say("mali: 3: the boot left the domain on: its protection and bus dividers stand (the S9+ port restores them only "
 		    "after a power-on of its own); nothing done\n");
@@ -1178,7 +1803,13 @@ step_gpu(void)
 	say("mali: 4: GPU_ID %#x: architecture %u.%u revision %u, product %u, version r%up%u, status %u\n", gpu_id,
 	    gpu_id >> 28, (gpu_id >> 24) & 0xf, (gpu_id >> 20) & 0xf, (gpu_id >> 16) & 0xf, (gpu_id >> 12) & 0xf,
 	    (gpu_id >> 4) & 0xff, gpu_id & 0xf);
-	if ((gpu_id >> 16) != MALI_G72) {
+	if (exynos9820) {
+		if ((gpu_id >> 16) != MALI_G76) {
+			say("mali: 4: not the S10's Mali-G76 (GPU_ID >> 16 should be %#x): nothing more is done with it\n", MALI_G76);
+			return false;
+		}
+		say("mali: 4: the Mali-G76 (Bifrost v7; Mesa's panfrost knows it as 0x7211)\n");
+	} else if ((gpu_id >> 16) != MALI_G72) {
 		if (((gpu_id >> 16) & 0xf00f) != 0x6001) {
 			say("mali: 4: not a Mali-G72 (GPU_ID >> 16 should be %#x): nothing more is done with it\n", MALI_G72);
 			return false;
@@ -1258,8 +1889,8 @@ step_cores(void)
 		    rd(mali, SHADER_READY), rd(mali, TILER_READY));
 		return false;
 	}
-	say("mali: 6: GPU_ID %#x (Mali-G72 r%up%u), %u shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
-	    (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff, __builtin_popcount(shader_mask), shader_mask, tiler, l2_mask);
+	say("mali: 6: GPU_ID %#x (Mali-%s r%up%u), %u shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
+	    exynos9820 ? "G76" : "G72", (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff, __builtin_popcount(shader_mask), shader_mask, tiler, l2_mask);
 	return true;
 }
 
@@ -1349,18 +1980,30 @@ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
  */
 static int mali_wait_event;
 static uint32_t mali_nap_us = 50;       /* boot-arg mali_nap_us (10 to 1000) */
+/*
+ * boot-arg mali_spin_us (50 to 2000): how long a job is polled for, every 2 us, before the naps. 200 everywhere but the
+ * Galaxy S10, where it is 600: there CoreAnimation's fragment jobs take 260-470 us on average (b1v082/b1v083: 47 of
+ * them a frame, the GPU 73 % busy and jobs 2 ms in the queue in the heavy seconds), so most of them ended in a nap and
+ * were seen a nap and a wake-up late, every one of them -- time the GPU stood idle with the next job waiting. The
+ * thread polling is bound to an A55 of its own (mali_worker()), which spun 200 us of every job already.
+ */
+static uint32_t mali_spin_us;
 static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
 
 static bool
 wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 {
-	uint64_t deadline;
+	uint64_t deadline, spin_until;
 
-	for (int i = 0; i < 20; i++) {
+	clock_interval_to_deadline(mali_spin_us != 0 ? mali_spin_us : 200, NSEC_PER_USEC, &spin_until);
+	for (;;) {
 		if ((rd(mali, at) & mask) == want) {
 			return true;
 		}
-		delay(10);
+		if (mach_absolute_time() >= spin_until) {
+			break;
+		}
+		delay(2);
 	}
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	while (mach_absolute_time() < deadline) {
@@ -1469,6 +2112,26 @@ static struct {
 	uint32_t count, slot, raw, status, mmu, fault, fault_address;
 	uint64_t chain, transtab, walk[3];      /* the tables the GPU had, and their entries for the fault's address */
 } last_failure;
+
+/*
+ * `count` pages of 4 KB (their physical addresses in phys[]) from GPU address `gpu` on, under one hold of the lock and
+ * with the entries pushed out of the cache a table's run at a time; false at the first that does not go in (the ones
+ * before it stay entered: the caller takes the whole range out again, as after hakios_mali_map()).
+ */
+bool hakios_mali_map_pages(uint64_t gpu, const uint64_t *phys, uint64_t count);
+bool
+hakios_mali_map_pages(uint64_t gpu, const uint64_t *phys, uint64_t count)
+{
+	bool done = true;
+
+	lck_mtx_lock(&mali_lock);
+	for (uint64_t i = 0; i < count && done; i++) {
+		done = map_page_deferred(gpu + i * 4096, phys[i], true);
+	}
+	pending_push();
+	lck_mtx_unlock(&mali_lock);
+	return done;
+}
 
 bool
 hakios_mali_map(uint64_t gpu, uint64_t phys)
@@ -1719,7 +2382,15 @@ static uint32_t sec_jobs;
 static uint32_t
 pll_mhz(void)
 {
-	uint32_t con0 = rd(cmu_g3d, PLL_CON0), m = (con0 >> 16) & 0x3ff, p = (con0 >> 8) & 0x3f, s = con0 & 7;
+	uint32_t con0, m, p, s;
+
+	if (exynos9820) {
+		/* PLL_G3D in CMU_TOP on the 9820, its output selected by the UEFI (no MUX_SEL to look at here) */
+		con0 = cmu_top != 0 ? rd(cmu_top, E9820_PLL_G3D_CON0) : 0;
+		m = (con0 >> 16) & 0x3ff, p = (con0 >> 8) & 0x3f, s = con0 & 7;
+		return p != 0 ? (uint32_t)(PLL_FIN_KHZ * m / p / 1000 >> s) : 0;
+	}
+	con0 = rd(cmu_g3d, PLL_CON0), m = (con0 >> 16) & 0x3ff, p = (con0 >> 8) & 0x3f, s = con0 & 7;
 
 	if (!(con0 & MUX_SEL)) {
 		return (uint32_t)(PLL_FIN_KHZ / 1000);
@@ -1924,7 +2595,7 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 	absolutetime_to_nanoseconds(queued, queued_ns);
 	*mhz = pll_mhz();
 	*switches = gov_on ? gov_switches : 0;
-	*g3d_mc = hakios_exynos_tmu_zone_mc(2);
+	*g3d_mc = exynos9820 ? s10_g3d_mc : hakios_exynos_tmu_zone_mc(2);
 	HakiosMaliCacheSecond();
 	return gov_on ? 2 : 1;
 }
@@ -1932,6 +2603,15 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 static void
 mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
+	/*
+	 * The Galaxy S10: this thread on an A55 of its own (logical cpu 1, the phone's core 2). It waits for each job by
+	 * polling the GPU, spinning for its first 200 us (wait_job()), at the kernel's priority, above every user thread: on
+	 * the scheduler's favourite, an A75, it took the processor from the window server's render thread (bound to cpu 4,
+	 * fb_cpu) and from the application being opened, about 50 jobs a frame. The GPU's registers answer an A55 as fast.
+	 */
+	if (exynos9820 && real_ncpus >= 5 && hakios_mali_bind_current_cpu(1) == 0) {
+		printf("mali: the jobs' thread bound to logical cpu 1 (an A55), now on cpu %d\n", cpu_number());
+	}
 	for (;;) {
 		uint64_t chain, seq;
 		bool fragment;
@@ -2068,7 +2748,8 @@ hakios_mali_wait(uint64_t seq, uint64_t timeout_ns)
 static void
 mali_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	say("mali: the Galaxy S9's Mali-G72: steps 1 to %u of %u (mali=%u)\n", last_step, STEPS, last_step);
+	say("mali: %s: steps 1 to %u of %u (mali=%u)\n", exynos9820 ? "the Galaxy S10's Mali-G76 (Exynos 9820)" :
+	    "the Galaxy S9's Mali-G72", last_step, STEPS, last_step);
 	for (step = 1; step <= last_step; step++) {
 		say("mali: step %u: %s\n", step, steps[step - 1].name);
 		if (!steps[step - 1].make()) {
@@ -2154,9 +2835,16 @@ hakios_mali_init(void)
 	(void)PE_parse_boot_argn("mali_pll", &mali_pll, sizeof(mali_pll));
 	(void)PE_parse_boot_argn("mali_mhz", &mali_mhz, sizeof(mali_mhz));
 	(void)PE_parse_boot_argn("mali_acpm", &mali_acpm, sizeof(mali_acpm));
+	(void)PE_parse_boot_argn("mali_khz", &s10_khz, sizeof(s10_khz));
+	if (s10_khz != 0 && (s10_khz < 100000 || s10_khz > 702000)) {
+		say("mali: mali_khz=%u is not a G76 rate of the 9820's (100000..702000): the UEFI's kept\n", s10_khz);
+		s10_khz = 0;
+	}
 	(void)PE_parse_boot_argn("mali_gov", &mali_gov, sizeof(mali_gov));
 	(void)PE_parse_boot_argn("mali_nap_us", &mali_nap_us, sizeof(mali_nap_us));
 	mali_nap_us = mali_nap_us < 10 ? 10 : mali_nap_us > 1000 ? 1000 : mali_nap_us;
+	(void)PE_parse_boot_argn("mali_spin_us", &mali_spin_us, sizeof(mali_spin_us));
+	mali_spin_us = mali_spin_us == 0 ? 0 : mali_spin_us < 50 ? 50 : mali_spin_us > 2000 ? 2000 : mali_spin_us;
 	if (!PE_parse_boot_argn("mali", &last_step, sizeof(last_step)) || last_step == 0) {
 		return;
 	}
@@ -2166,6 +2854,22 @@ hakios_mali_init(void)
 		return;
 	}
 	b6out_target = (uint8_t)((mali_uv - 300000) / 6250);
+	{
+		DTEntry node;
+		void const *prop;
+		unsigned int size;
+
+		if (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
+		    SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess && size > 0 &&
+		    strncmp(prop, "beyond1lte", size) == 0) {
+			exynos9820 = true;
+			/* nothing of the supply or the clock is this driver's on the S10: the UEFI's */
+			mali_gov = 0;
+			mali_pll = 0;
+			mali_acpm = 0;
+			mali_spin_us = mali_spin_us != 0 ? mali_spin_us : 600;
+		}
+	}
 	if (pe_arm_get_soc_base_phys() != STARLTE_SOC_BASE) {
 		say("mali: mali= is for the Galaxy S9 (the loader's platform starlte, registers from %#lx), and this is not it "
 		    "(%#lx): nothing touched\n", STARLTE_SOC_BASE, (unsigned long)pe_arm_get_soc_base_phys());

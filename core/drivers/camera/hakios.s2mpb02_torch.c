@@ -16,6 +16,19 @@
  * The pins are the SoC's, so a restart -- how every run of this port ends -- puts the LED out whatever happened.
  * Android's flashlight is 60 mA (code 3); iOS's levels are thousandths of that, never more.
  *
+ * The Galaxy S10 (beyond1lte, Exynos 9820; on there by default, s10_torch=0 leaves it off): the same chip at the same
+ * address on the same bus, hsi2c@10920000 (USI10_USI of PERIC1; the S10's own device tree, s2mpb02_pmic@59, and
+ * fimc-is-flash-gpio@0: "samsung,sensor-flash-s2mpb02", torch-gpio gpg2-4, flash-gpio gpg3-6), its pins gpp6-0/1
+ * function 2 as on the S9. What differs, from the S10's Android kernel (exynos9820 cmucal-sfr.c, exynos9820.dts,
+ * leds-s2mpb02.c with beyond1lte_defconfig):
+ *   - USI10_USI's mode word is SYSREG_PERIC1 0x10821038 (usi_10), its clocks CMU_PERIC1 RSTNSYNC_CLK_PERIC1_OSCCLK
+ *     +0x2018, RSTNSYNC_CLK_PERIC1_USI10_USI +0x2078, USI10_USI IPCLK +0x20E8 and PCLK +0x20EC, Q-channel +0x3060,
+ *     divider +0x1828, the USI's own user mux PLL_CON0_MUX_CLKCMU_PERIC1_USI10_USI_USER +0x0260; the IP clock as the
+ *     UEFI left it (mux bit 4: the 400 MHz branch, over the divider), as the S10's touch driver works it out;
+ *   - flash1 is pin 6 of gpg3 (the S9's 5); both banks at +0xC0 of their GPIO blocks (exynos9820-pinctrl.dtsi order);
+ *   - no iris scanner, so FLED_CTRL2 gets only its torch bits [3:0] = 4 (CONFIG_LEDS_IRIS_IRLED_SUPPORT is off in
+ *     beyond1lte_defconfig: s2mpb02_led_setup() writes no 0x38 there).
+ *
  * Writing to a PMIC is not like writing anywhere else: the S2MPB02 makes the cameras' supplies (and the proximity
  * sensor's LED's) as well. Every write goes through one function that takes the flash block's four registers alone
  * (0x12-0x15), and is read back; a write that does not read back ends all writing for the run.
@@ -78,7 +91,8 @@ say(const char *format, ...)
 #define GPG2            0x0C0           /* in PERIC0's: torch1 is pin 4 */
 #define GPG3            0x0C0           /* in PERIC1's: flash1 is pin 5 */
 #define TORCH_PIN       4
-#define FLASH_PIN       5
+static uint32_t FLASH_PIN = 5;          /* the S10's: 6 */
+static bool s10;
 
 static struct hakios_hsi2c bus = {
 	.name = "s2mpb02",
@@ -215,7 +229,8 @@ static bool
 configure(void)
 {
 	return put_bits(FLED_CTRL1, 0x08, 0x00) && put_bits(FLED_CUR1, 0x0f, 1) && put_bits(FLED_TIME1, 0x0f, 0x0f) &&
-	       put_bits(FLED_CTRL1, 0xc0, 0x00) && put_bits(FLED_CTRL2, 0xff, FLED_CTRL2_ANDROID);
+	       put_bits(FLED_CTRL1, 0xc0, 0x00) &&
+	       (s10 ? put_bits(FLED_CTRL2, 0x0f, 0x04) : put_bits(FLED_CTRL2, 0xff, FLED_CTRL2_ANDROID));
 }
 
 /* ---- /dev/hakios-torch ---- */
@@ -276,7 +291,14 @@ torch_thread(void *arg, __unused wait_result_t result)
 	if (peric0 == 0 || peric1 == 0 || !hakios_hsi2c_map(&bus, say)) {
 		goto out;
 	}
-	say("s2mpb02: 1: torch1 (gpg2-4): CON %x DAT %x; flash1 (gpg3-5): CON %x DAT %x\n",
+	if (bus.ipclk_mhz == 0) {
+		/* the S10: USI10's IP clock as the UEFI left it -- its user mux (bit 4: the 400 MHz branch) and divider */
+		uint32_t mux = rd(bus.cmu, bus.mux), div = rd(bus.cmu, bus.div) & 0xf;
+
+		bus.ipclk_mhz = (mux & 0x10) ? 400 / (div + 1) : 26;
+		say("s2mpb02: 1: USI10's clock: mux %x, divider %u: %u MHz\n", mux, div + 1, bus.ipclk_mhz);
+	}
+	say("s2mpb02: 1: torch1 (gpg2-4): CON %x DAT %x; flash1 (gpg3-%u): CON %x DAT %x\n", FLASH_PIN,
 	    (rd(peric0 + GPG2, 0) >> (4 * TORCH_PIN)) & 0xf, (rd(peric0 + GPG2, 4) >> TORCH_PIN) & 1,
 	    (rd(peric1 + GPG3, 0) >> (4 * FLASH_PIN)) & 0xf, (rd(peric1 + GPG3, 4) >> FLASH_PIN) & 1);
 	hakios_hsi2c_power(&bus);
@@ -342,9 +364,27 @@ void
 hakios_s2mpb02_torch_init(void)
 {
 	uint32_t steps = 0, camera = 0;
+	char platform[32] = "";
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("torch", &steps, sizeof(steps)) || steps == 0) {
+	if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) && strcmp(platform, "beyond1lte") == 0) {
+		uint32_t on = 1;
+
+		PE_parse_boot_argn("s10_torch", &on, sizeof(on));
+		if (on == 0) {
+			return;
+		}
+		s10 = true;
+		steps = 3;                              /* the flashlight for iOS (torch=N still says otherwise) */
+		FLASH_PIN = 6;
+		bus.name = "s2mpb02 (S10)";
+		bus.usi_mode_pa = 0x10821038;           /* SYSREG_PERIC1: usi_10 (USI10_USI) */
+		bus.gates[0] = 0x2018, bus.gates[1] = 0x2078, bus.gates[2] = 0x20E8, bus.gates[3] = 0x20EC, bus.ngates = 4;
+		bus.qch = 0x3060, bus.div = 0x1828, bus.mux = 0x0260;
+		bus.ipclk_mhz = 0;                      /* from the CMU at step 1 */
+	}
+	PE_parse_boot_argn("torch", &steps, sizeof(steps));
+	if (steps == 0) {
 		return;
 	}
 	if (pe_arm_get_soc_base_phys() != 0x10000000) {

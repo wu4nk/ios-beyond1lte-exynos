@@ -122,6 +122,14 @@ extern int sync_internal(void);          /* bsd/vfs/vfs_syscalls.c: a shutdown's
  */
 #define UFS_DATA_PART      "USERDATA"
 #define UFS_DATA_PART_MIN  262144ULL                   /* blocks of 4096: 1 GiB */
+/*
+ * The Galaxy S10's (beyond1lte): no darwin, and no partition to give up (Android's and Windows' are kept), so the data
+ * volume is the end of hakios, the partition iOS's system image is written into: from block 622592 (2.375 GiB; the
+ * image is 2.33 GiB, devices/beyond1lte/build-s10.sh checks that it stays below) to the end, 640 MiB.
+ */
+#define UFS_TAIL_PART      "hakios"
+#define UFS_TAIL_FIRST     622592ULL                   /* hakios's blocks of 4096 */
+#define UFS_TAIL_MIN       (UFS_TAIL_FIRST + 131072ULL) /* at least 512 MiB of it past that */
 
 struct loader_block_part {
 	char name[36];
@@ -192,7 +200,7 @@ static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
 static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
 static int ufs_bmajor = -1, ufs_cmajor = -1;
 static bool ufs_ready, ufs_dead;
-static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
+static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us, ufs_worst_us;
 static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
 static uint64_t ufs_small, ufs_medium, ufs_large; /* requests of <= 4 KB, <= 64 KB, more */
 static uint64_t ufs_sequential;                 /* requests that start where the one before ended */
@@ -445,6 +453,9 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 
 		absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
 		ufs_wait_us += ns / 1000;
+		if (ns / 1000 > ufs_worst_us) {
+			ufs_worst_us = ns / 1000;
+		}
 	}
 	status = ufs_page->answer.status;
 	if (status != 0) {
@@ -524,6 +535,40 @@ hakios_ufs_report(const char *when)
 		    "finish, %llu refused here\n", when, ufs_writes, ufs_write_bytes, ufs_write_errors,
 		    ufs_write_refused);
 	}
+}
+
+/*
+ * fps_log's once a second (MiniIOMobileFramebuffer.cpp): what was read in the second before -- requests, bytes, the
+ * time spent waiting for them -- into line; 0 if nothing was (so nothing is said)
+ */
+int hakios_ufs_second(char *line, unsigned long size);
+int
+hakios_ufs_second(char *line, unsigned long size)
+{
+	static uint64_t requests, bytes, wait_us, loader_ticks, copy_us, worst_us;
+	uint64_t r = ufs_requests, b = ufs_bytes, w = ufs_wait_us, l = ufs_ready && !ufs_own ? ufs_page->answer.ticks : 0;
+	uint64_t c = ufs_copy_us, loader_ns = 0;
+
+	if (!ufs_ready || ufs_own || r == requests) {
+		requests = r;
+		return 0;
+	}
+	/*
+	 * of the wait, how much UEFI's ReadBlocks itself took on core 0 (the loader's clock); the rest is core 0 doing
+	 * something else (the log into RAM, to the ESP, USB) or noticing late; and the longest one request waited
+	 */
+	absolutetime_to_nanoseconds(l - loader_ticks, &loader_ns);
+	snprintf(line, size, "ufs: %llu reads, %llu KB, waited %llu ms for them in the last second; of it in ReadBlocks %llu ms; "
+	    "copying %llu ms; the longest wait %llu us\n", r - requests, (b - bytes) >> 10, (w - wait_us) / 1000,
+	    loader_ns / 1000000, (c - copy_us) / 1000, ufs_worst_us);
+	requests = r;
+	bytes = b;
+	wait_us = w;
+	loader_ticks = l;
+	copy_us = c;
+	ufs_worst_us = 0;
+	(void)worst_us;
+	return 1;
 }
 
 static uint64_t
@@ -3013,7 +3058,7 @@ nufs_fences(int data_unit_lun)
 		volatile struct loader_block_part *d = &ufs_page->part[ufs_write_part];
 		const struct ufshc_unit *n = ufshc_unit((uint8_t)data_unit_lun);
 
-		all &= ufshc_deny((uint8_t)data_unit_lun, 0, d->start_lba, "before USERDATA") == 0;
+		all &= ufshc_deny((uint8_t)data_unit_lun, 0, d->start_lba + ufs_write_first, "before USERDATA") == 0;
 		if (n != NULL && d->start_lba + d->blocks < n->blocks) {
 			all &= ufshc_deny((uint8_t)data_unit_lun, d->start_lba + d->blocks, n->blocks - d->start_lba - d->blocks,
 			    "after USERDATA") == 0;
@@ -3089,10 +3134,11 @@ nufs_prove_fences(int data_unit_lun, bool window)
 	}
 	if (ufs_write_part >= 0 && data_unit_lun >= 0) {
 		volatile struct loader_block_part *d = &ufs_page->part[ufs_write_part];
-		const char *first = ufshc_write_refusal((uint8_t)data_unit_lun, d->start_lba, 1);
+		uint64_t start = d->start_lba + ufs_write_first;        /* (the S10's: /var, past the system image) */
+		const char *first = ufshc_write_refusal((uint8_t)data_unit_lun, start, 1);
 		const char *past = ufshc_write_refusal((uint8_t)data_unit_lun, d->start_lba + d->blocks - 1, 2);
-		const char *before = d->start_lba == 0 ? "(it begins at block 0)" :
-		    ufshc_write_refusal((uint8_t)data_unit_lun, d->start_lba - 1, 2);
+		const char *before = start == 0 ? "(it begins at block 0)" :
+		    ufshc_write_refusal((uint8_t)data_unit_lun, start - 1, 2);
 
 		tried += 3;
 		nufs_say("ufs: nufs: fence test: USERDATA's first block %s (%s); its last and the next refused (%s); the block "
@@ -3250,6 +3296,8 @@ nufs_soak_run(void)
 }
 
 /* ufs=3: all of it, from hakios_ufs_init, before the devices answer anything (ufs_ready false) */
+void hakios_ufshc_carve(uint64_t pa, uint64_t size);
+
 static void
 ufs_nufs_start(void)
 {
@@ -3260,6 +3308,20 @@ ufs_nufs_start(void)
 	bool window = false;
 
 	ufshc_log_direct(true);
+	{
+		/* the SoC by the loader's platform: the Galaxy S10's Exynos 9820 (ufs_native_soc= still says otherwise) */
+		char platform[32] = "";
+
+		if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) && strcmp(platform, "beyond1lte") == 0) {
+			strlcpy(soc, "exynos9820", sizeof(soc));
+		}
+	}
+	/* the loader's memory below 4 GB for the controller, offered with no controller named (xnuloader: ufs=3) */
+	if (ufs_page->native.hc_pa == 0 && ufs_page->native.area_pa != 0 && ufs_page->native.area_size != 0) {
+		hakios_ufshc_carve(ufs_page->native.area_pa, ufs_page->native.area_size);
+		nufs_say("ufs: nufs: the loader's %u KB at %llx for the controller's descriptors and buffers\n",
+		    ufs_page->native.area_size >> 10, ufs_page->native.area_pa);
+	}
 	(void)PE_parse_boot_arg_str("ufs_native_soc", soc, sizeof(soc));
 	PE_parse_boot_argn("ufs_native_ro", &ro, sizeof(ro));
 	PE_parse_boot_argn("ufs_native_verify", &ufs_nufs_verify, sizeof(ufs_nufs_verify));
@@ -3338,8 +3400,10 @@ ufs_nufs_start(void)
 		int k = nufs_unit_of((uint32_t)ufs_write_part);
 
 		data_lun = k >= 0 ? ufs_nufs_units[k].lun : 0xff;
-		if (data_lun == 0xff || strncmp((const char *)ufs_page->part[ufs_write_part].name, UFS_DATA_PART,
-		    sizeof(UFS_DATA_PART)) != 0) {
+		/* USERDATA (the S9's), or the tail of the system's partition past its image (the S10's hakios: /var) */
+		if (data_lun == 0xff || (strncmp((const char *)ufs_page->part[ufs_write_part].name, UFS_DATA_PART,
+		    sizeof(UFS_DATA_PART)) != 0 && strncmp((const char *)ufs_page->part[ufs_write_part].name, UFS_TAIL_PART,
+		    sizeof(UFS_TAIL_PART)) != 0)) {
 			data_lun = -1;
 		}
 	}
@@ -3351,7 +3415,8 @@ ufs_nufs_start(void)
 	if (!ufs_nufs_ro && ufs_write_part >= 0 && data_lun >= 0) {
 		volatile struct loader_block_part *d = &ufs_page->part[ufs_write_part];
 
-		window = ufshc_open_window((uint8_t)data_lun, d->start_lba, d->blocks) == 0;
+		/* from ufs_write_first: the S10's system image before /var stays read only here too */
+		window = ufshc_open_window((uint8_t)data_lun, d->start_lba + ufs_write_first, d->blocks - ufs_write_first) == 0;
 		if (!window) {
 			nufs_say("ufs: nufs: USERDATA's window could not be opened: everything read only\n");
 			ufshc_force_ro();
@@ -3560,13 +3625,15 @@ hakios_ufs_init(void)
 		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
 			const char *name = (const char *)ufs_page->part[i].name, *why = NULL;
 			bool darwin = strncmp(name, "darwin", 7) == 0;
+			bool tail = strncmp(name, UFS_TAIL_PART, sizeof(UFS_TAIL_PART)) == 0;
+			uint64_t first = darwin ? UFS_WRITE_FIRST : tail ? UFS_TAIL_FIRST : 0;
 
-			if (!darwin && strncmp(name, UFS_DATA_PART, sizeof(UFS_DATA_PART)) != 0) {
+			if (!darwin && !tail && strncmp(name, UFS_DATA_PART, sizeof(UFS_DATA_PART)) != 0) {
 				continue;
 			}
 			if (i != offered - 1) {
 				why = "the loader offers another partition";
-			} else if (ufs_page->write_first != (darwin ? UFS_WRITE_FIRST : 0)) {
+			} else if (ufs_page->write_first != first) {
 				why = "the loader would write it from another block";
 			} else if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
 				why = "it is a whole logical unit, not the partition";
@@ -3575,8 +3642,9 @@ hakios_ufs_init(void)
 				 * has compared with the loader's reads; the device path this firmware gives
 				 * says no logical unit number at all, so part[].lun is 0xff for every unit */
 				why = "it is not on the first logical unit";
-			} else if (ufs_page->part[i].blocks < (darwin ? UFS_DARWIN_MIN : UFS_DATA_PART_MIN)) {
-				why = darwin ? "it is smaller than the layout's 20 GiB" : "it is smaller than 1 GiB";
+			} else if (ufs_page->part[i].blocks < (darwin ? UFS_DARWIN_MIN : tail ? UFS_TAIL_MIN : UFS_DATA_PART_MIN)) {
+				why = darwin ? "it is smaller than the layout's 20 GiB" : tail ? "it leaves less than 512 MiB past the system" :
+				    "it is smaller than 1 GiB";
 			} else if (ufs_page->part[i].block_size != 4096) {
 				why = "its blocks are not 4096 bytes";
 			}
@@ -3585,7 +3653,7 @@ hakios_ufs_init(void)
 				continue;
 			}
 			ufs_write_part = (int)i;
-			ufs_write_first = darwin ? UFS_WRITE_FIRST : 0;
+			ufs_write_first = first;
 		}
 		if (ufs_write_part >= 0) {
 			const char *name = (const char *)ufs_page->part[ufs_write_part].name;
@@ -3615,7 +3683,12 @@ hakios_ufs_init(void)
 		hakios_ufs_summary("after the start", HAKIOS_UFS_SAY_LOG | HAKIOS_UFS_SAY_PRINTF);
 		PE_parse_boot_argn("ufs_native_log", &every, sizeof(every));
 		PE_parse_boot_argn("fps_log", &fps, sizeof(fps));
-		if ((every != 0 || fps != 0) && kernel_thread_start(nufs_summary_thread, NULL, &thread) == KERN_SUCCESS) {
+		/*
+		 * (and whenever the switch was made: the loader reads the last of these in the reserved RAM to tell a run
+		 * whose own driver worked from one whose did not, xnuloader pram_last_nufs_ok; the speed is in it too)
+		 */
+		if ((every != 0 || fps != 0 || ufs_nufs_on) && kernel_thread_start(nufs_summary_thread, NULL, &thread) ==
+		    KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
 	}

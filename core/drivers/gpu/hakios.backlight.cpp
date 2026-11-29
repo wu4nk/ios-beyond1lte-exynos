@@ -34,6 +34,8 @@
 extern "C" {
 int hakios_panel_register(const char * name, int (*set)(int level));
 int hakios_panel_brightness(int level);
+int hakios_panel_register_power(int (*power)(int on));
+int hakios_panel_power(int on);
 void hakios_backlight_publish(IOService * display);
 }
 
@@ -45,6 +47,28 @@ static const char * gPanelName;
 static int (*gPanelSet)(int level);
 static int gPanelLevel = -1;
 static uint32_t gBacklightStep;                 /* backlight=: 0 none, 1 said only, 2 taken */
+
+/*
+ * The display's power (b1v188): a panel driver that can blank its pixels registers here, and the framebuffer's
+ * RequestPowerChange (MiniIOMobileFramebuffer.cpp, patch 1523) reaches it: 0 off, anything else on. ENODEV without one.
+ */
+static int (*gPanelPower)(int on);
+
+int
+hakios_panel_register_power(int (*power)(int on))
+{
+	if (power == NULL || gPanelPower != NULL) {
+		return EBUSY;
+	}
+	gPanelPower = power;
+	return 0;
+}
+
+int
+hakios_panel_power(int on)
+{
+	return gPanelPower != NULL ? gPanelPower(on) : ENODEV;
+}
 
 /* a panel driver that can set its brightness, 0-255: once, at its start */
 int

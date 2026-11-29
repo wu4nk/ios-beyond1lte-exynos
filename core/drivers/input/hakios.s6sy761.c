@@ -58,6 +58,8 @@
 #include <sys/hakios.viewport.h>
 #include <sys/systm.h>
 
+extern uint64_t loader_touch_last;      /* osfmk/arm64/loader_return.c */
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void delay(int usec);
@@ -81,10 +83,21 @@ say(const char *format, ...)
 }
 
 /* ---- where things are ---- */
-#define ALIVE_PA                0x14050000UL
-#define GPA1                    0x040
+/*
+ * s6sy761=1 is the Galaxy S9 (Exynos 9810, the values below), s6sy761=2 the Galaxy S10 (beyond1lte, Exynos 9820): the
+ * same HSI2C (USI03 at 0x104B0000), chip address and pins, but its USI system register, its clock gates and the IRQ
+ * pin's ALIVE block moved, and the chip is Samsung's "y771" (sec_ts/y771 in Samsung's 9820 kernel): the waiting-event
+ * count is 5 bits (bit 5 is max_energy_flag: masked as 6 bits it reads 32 stale events: ghost touches), and only some
+ * touch types are fingers. Its values are the ones the exynos-woa Windows driver runs this touch screen with
+ * (github.com/wu4nk/exynos-woa drivers/S10Touch/DirectI2c.c and S10Touch.h, device-validated 2026-11-03), and the
+ * exynos-woa UEFI (v0.1.8 and later) leaves the chip powered, sensing, and USI03's clock at 400 / 2 MHz: nothing of
+ * the PMIC is touched on the S10 (its supplies are the S2MPS19's, not the S9's LDO35/43).
+ */
+static uint64_t ALIVE_PA = 0x14050000UL;
+static uint32_t GPA1 = 0x040;
 #define IRQ_PIN                 0
 #define CHIP                    0x48
+static bool y771;               /* the S10's chip */
 
 static struct hakios_hsi2c bus = {
 	.name = "s6sy761",
@@ -113,7 +126,15 @@ static struct hakios_hsi2c bus = {
 #define FINGERS                 10
 
 #define POLL_MS                 4
-#define MINUTE_TICKS            (60 * 1000 / POLL_MS)
+/*
+ * While a finger is on the screen (and for ACTIVE_MS after the last event): every POLL_ACTIVE_US. At 4 ms a move was
+ * seen 0 to 4 ms after the chip had it, 2 on average, and stamped when seen: with the chip's reports a few ms apart,
+ * the times iOS measures a swipe's speed by were off by up to the whole interval between two of them (a flick to the
+ * home screen or into an app came out uneven: "the touch is not quite right yet"). One GPIO read a millisecond, only
+ * while touched.
+ */
+#define POLL_ACTIVE_US          1000
+#define ACTIVE_MS               150
 
 static vm_offset_t alive;
 static uint32_t res_x = 4096, res_y = 4096;
@@ -123,6 +144,36 @@ static struct {
 	uint64_t events, downs;
 } stats;
 static bool finger_down[FINGERS];
+/*
+ * The lift's last sample (b1v188). Run v188b (2026-11-29, 24 strokes at 120 Hz, the chip's 7.7/8.8 ms): in 10 of the 11
+ * fast swipes the last move before the release went 40-90% further than the steps before it, in the same direction
+ * and at the same 8 ms (102 102 105 102 -> 147; 141 166 184 197 -> 274; 208 212 204 185 -> 301), while the steps
+ * before varied by 15%; the contact's size and strength (bytes 4-6) did not fall to give it away. iOS takes the
+ * release's speed from the last samples, so a flick flew on further and faster than the finger moved ("lift the finger
+ * and it is still a bit loose"). Such a step (over LIFT_RATIO times the one before, at least LIFT_MIN_STEP, onward, and
+ * the two steps before it within LIFT_STEADY of each other: a swipe going steadily, not one speeding up from its start)
+ * is held back one report. Replayed on v188b's 253 moves: the 10 release steps held and dropped, 3 others held (8 ms late once):
+ * a release next drops it (the finger up where it was before it); a move next drops it too (that move carries the way
+ * on: posting the held one then would put two samples 0 ms apart, an infinite speed, into iOS's velocity: "khựng");
+ * LIFT_HOLD_MS without either posts it with the time it came (hakios_touch_post_at). Boot-arg s6sy761_lift=0: every
+ * move as it comes.
+ */
+#define LIFT_RATIO_X100         135
+#define LIFT_MIN_STEP           40      /* chip units (of 4096) a report: slower than this is never held */
+#define LIFT_STEADY_X100        125
+#define LIFT_HOLD_MS            14
+static uint32_t lift_filter = 1;
+static struct {
+	uint32_t n;                     /* positions posted since down (0..3 kept) */
+	int32_t x[3], y[3];             /* the chip's coordinates of the last three posted, the newest last */
+	uint32_t px, py;                /* what was last posted (normalised) */
+	bool held;
+	int32_t hx, hy;
+	uint32_t hnx, hny;
+	uint64_t held_at;
+} lift[FINGERS];
+static uint64_t lift_held_count, lift_dropped_count;
+extern void hakios_touch_post_at(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t when); /* patch 1203 */
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t off)
@@ -162,6 +213,50 @@ chip_read(uint8_t cmd, uint8_t *answer, uint32_t len)
 	return error;
 }
 
+/*
+ * The chip's touch functions (0x30, two bytes little-endian; sec_ts.h SEC_TS_BIT_SETFUNC_*): bit 0 touch, 1 hover,
+ * 2 cover, 3 glove, 4 stylus, 5 palm, 6 wet, 7 proximity. Samsung's sec_ts y771 starts with TOUCH | PALM | WET (0x61,
+ * SEC_TS_DEFAULT_ENABLE_BIT_SETFUNC), and so do exynos-woa's and ios-b1lte's drivers; nothing here wrote it before, so the
+ * chip ran with whatever the boot loader left. With glove or hover on, the chip senses a finger above the glass: one
+ * lifted is still "touching" for a moment before its release comes (b1v124: "lift the finger and the touch stays there
+ * a short while"). The S10 gets 0x61 with glove, hover, stylus and proximity off (boot-arg s6sy761_func=<n>: that value).
+ */
+#define CMD_TOUCH_FUNCTION      0x30
+#define FUNC_DEFAULT            0x0061u
+#define FUNC_SENSE_ABOVE        0x009au /* hover, glove, stylus, proximity */
+
+static void
+set_touch_function(const char *when)
+{
+	uint8_t now[2] = { 0, 0 }, want[2];
+	uint32_t value = FUNC_DEFAULT, before;
+	bool asked;
+
+	if (!y771) {
+		return;
+	}
+	asked = PE_parse_boot_argn("s6sy761_func", &value, sizeof(value));
+	if (chip_read(CMD_TOUCH_FUNCTION, now, sizeof(now)) != 0) {
+		say("s6sy761: %s: touch functions not read\n", when);
+		return;
+	}
+	before = (uint32_t)now[1] << 8 | now[0];
+	if (!asked) {
+		/* b1v126: writing 0x61 by default made touch worse on the phone (b1v125): only read, unless asked */
+		say("s6sy761: %s: touch functions %04x, left as the boot loader set them\n", when, before);
+		return;
+	}
+	want[0] = (uint8_t)value;
+	want[1] = (uint8_t)(value >> 8);
+	if (chip_write(CMD_TOUCH_FUNCTION, want, sizeof(want)) != 0) {
+		say("s6sy761: %s: touch functions %04x, %04x not written\n", when, before, value);
+		return;
+	}
+	(void)chip_read(CMD_TOUCH_FUNCTION, now, sizeof(now));
+	say("s6sy761: %s: touch functions %04x -> %04x (read back %04x)%s\n", when, before, value,
+	    (uint32_t)now[1] << 8 | now[0], (before & FUNC_SENSE_ABOVE) ? ": glove/hover sensing was on" : "");
+}
+
 /* ---- events ---- */
 
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
@@ -174,9 +269,67 @@ static void
 all_up(void)
 {
 	for (uint32_t f = 0; f < FINGERS; f++) {
+		lift[f].held = false;
+		lift[f].n = 0;
 		if (finger_down[f]) {
 			finger_down[f] = false;
 			hakios_touch_post(HAKIOS_TOUCH_UP, f, 0, 0);
+		}
+	}
+}
+
+static void
+lift_posted(uint32_t id, int32_t x, int32_t y, uint32_t nx, uint32_t ny)
+{
+	lift[id].x[0] = lift[id].x[1];
+	lift[id].y[0] = lift[id].y[1];
+	lift[id].x[1] = lift[id].x[2];
+	lift[id].y[1] = lift[id].y[2];
+	lift[id].x[2] = x;
+	lift[id].y[2] = y;
+	lift[id].px = nx;
+	lift[id].py = ny;
+	if (lift[id].n < 3) {
+		lift[id].n++;
+	}
+}
+
+/* a held step posted after all (the finger stopped there), stamped when it came */
+static void
+lift_flush(uint32_t id)
+{
+	if (lift[id].held) {
+		lift[id].held = false;
+		hakios_touch_post_at(HAKIOS_TOUCH_MOVE, id, lift[id].hnx, lift[id].hny, lift[id].held_at);
+		lift_posted(id, lift[id].hx, lift[id].hy, lift[id].hnx, lift[id].hny);
+	}
+}
+
+/* whether this move is the lift's overshoot-like step, to be held */
+static bool
+lift_suspect(uint32_t id, int32_t x, int32_t y)
+{
+	if (!lift_filter || lift[id].n < 3) {
+		return false;
+	}
+	int64_t sx = x - lift[id].x[2], sy = y - lift[id].y[2];
+	int64_t px = lift[id].x[2] - lift[id].x[1], py = lift[id].y[2] - lift[id].y[1];
+	int64_t qx = lift[id].x[1] - lift[id].x[0], qy = lift[id].y[1] - lift[id].y[0];
+	int64_t step2 = sx * sx + sy * sy, prev2 = px * px + py * py, prev3 = qx * qx + qy * qy;
+	const int64_t k = LIFT_STEADY_X100 * LIFT_STEADY_X100;
+
+	return step2 >= (int64_t)LIFT_MIN_STEP * LIFT_MIN_STEP && prev2 > 0 && prev3 > 0 &&
+	       step2 * 10000 > prev2 * LIFT_RATIO_X100 * LIFT_RATIO_X100 && sx * px + sy * py > 0 &&
+	       prev2 * 10000 <= prev3 * k && prev3 * 10000 <= prev2 * k;
+}
+
+/* from the poll loop: a step held longer than LIFT_HOLD_MS goes out */
+static void
+lift_timeouts(uint64_t now, uint64_t hold)
+{
+	for (uint32_t f = 0; f < FINGERS; f++) {
+		if (lift[f].held && now - lift[f].held_at >= hold) {
+			lift_flush(f);
 		}
 	}
 }
@@ -186,6 +339,12 @@ handle_event(const uint8_t *e)
 {
 	uint32_t kind = e[0] & 3;
 
+	if (trace_left > 0 && y771) {
+		/* the S10: every event as the chip sent it, to see what a lift looks like on the y771 */
+		say("s6sy761: t %llu ms: raw %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    (unsigned long long)(mach_absolute_time() / 26000), e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+	}
+
 	if (kind == 0) {
 		uint32_t id = (e[0] >> 2) & 0xf, state = e[0] >> 6;
 		uint32_t x = (uint32_t)e[1] << 4 | e[3] >> 4, y = (uint32_t)e[2] << 4 | (e[3] & 0xf);
@@ -194,12 +353,23 @@ handle_event(const uint8_t *e)
 		if (id == 0 || id > FINGERS || state == 0) {
 			return;
 		}
+		if (y771) {
+			/* the touch type (sec_ts y771: ttype = b6[7:6] << 2 | b7[7:6]): normal, glove, palm, wet are fingers;
+			 * hover, flip cover, stylus, proximity are not (the exynos-woa driver's 1.0.1 fix) */
+			uint32_t ttype = (uint32_t)(e[6] >> 6) << 2 | e[7] >> 6;
+
+			if (ttype != 0 && ttype != 3 && ttype != 5 && ttype != 6 && state != 3) {
+				return;
+			}
+		}
 		id--;
 		/* the CPU governor's touch boost (cpufreq_gov=1): a stamp and, at the first event, its thread woken; no wait */
 		hakios_exynos_cpufreq_touch();
+		/* and the timed run's: it does not end under a finger (osfmk/arm64/loader_return.c) */
+		__atomic_store_n(&loader_touch_last, mach_absolute_time(), __ATOMIC_RELEASE);
 		if (trace_left > 0) {
 			trace_left--;
-			say("s6sy761: t %llu ms: finger %u %s at %u,%u\n", (unsigned long long)(mach_absolute_time() / 24000), id,
+			say("s6sy761: t %llu ms: finger %u %s at %u,%u\n", (unsigned long long)(mach_absolute_time() / (y771 ? 26000 : 24000)), id,
 			    state == 3 ? "up" : (finger_down[id] ? "moved" : "down"), x, y);
 		}
 		nx = x >= res_x - 1 ? 65535 : x * 65535 / (res_x - 1);
@@ -217,14 +387,41 @@ handle_event(const uint8_t *e)
 		if (state == 3) {
 			if (finger_down[id]) {
 				finger_down[id] = false;
+				if (lift[id].held) {
+					/* the step before the release: dropped, the finger up where it last was */
+					lift[id].held = false;
+					lift_dropped_count++;
+					nx = lift[id].px;
+					ny = lift[id].py;
+				}
 				hakios_touch_post(HAKIOS_TOUCH_UP, id, nx, ny);
 			}
+			lift[id].n = 0;
 		} else if (!finger_down[id]) {
 			finger_down[id] = true;
 			stats.downs++;
+			lift[id].n = 0;
+			lift[id].held = false;
 			hakios_touch_post(HAKIOS_TOUCH_DOWN, id, nx, ny);
+			lift_posted(id, (int32_t)x, (int32_t)y, nx, ny);
 		} else {
-			hakios_touch_post(HAKIOS_TOUCH_MOVE, id, nx, ny);
+			if (lift[id].held) {
+				/* the finger went on: the held step dropped, this move carries the way (its history kept) */
+				lift[id].held = false;
+				lift_posted(id, lift[id].hx, lift[id].hy, lift[id].px, lift[id].py);
+			}
+			if (lift_suspect(id, (int32_t)x, (int32_t)y)) {
+				lift[id].held = true;
+				lift[id].hx = (int32_t)x;
+				lift[id].hy = (int32_t)y;
+				lift[id].hnx = nx;
+				lift[id].hny = ny;
+				lift[id].held_at = mach_absolute_time();
+				lift_held_count++;
+			} else {
+				hakios_touch_post(HAKIOS_TOUCH_MOVE, id, nx, ny);
+				lift_posted(id, (int32_t)x, (int32_t)y, nx, ny);
+			}
 		}
 	} else if (kind == 1) {
 		uint32_t type = (e[0] >> 2) & 0xf, sid = e[1];
@@ -233,6 +430,7 @@ handle_event(const uint8_t *e)
 			/* the chip started again by itself (its watchdog): sensing is off again */
 			say("s6sy761: the chip restarted itself: sense on again\n");
 			all_up();
+			set_touch_function("restart");
 			(void)chip_write(CMD_SENSE_ON, NULL, 0);
 		} else if (type == 1 && sid == 1) {
 			say("s6sy761: the chip's event queue was full: emptied, every finger up\n");
@@ -254,7 +452,7 @@ read_events(void)
 		return;
 	}
 	handle_event(one);
-	left = one[7] & 0x3f;
+	left = one[7] & (y771 ? 0x1f : 0x3f);
 	if (left == 0) {
 		return;
 	}
@@ -352,6 +550,13 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 		goto out;
 	}
 	say("s6sy761: the IRQ pin: CON %x, %s\n", rd(alive, GPA1) & 0xf, irq_low() ? "low (events waiting)" : "high");
+	if (bus.ipclk_mhz == 0) {
+		/* the S10: USI03's IP clock as the UEFI left it -- its user mux (bit 4: the 400 MHz CLKCMU_PERIC0_IP) and divider */
+		uint32_t mux = rd(bus.cmu, bus.mux), div = rd(bus.cmu, bus.div) & 0xf;
+
+		bus.ipclk_mhz = (mux & 0x10) ? 400 / (div + 1) : 26;
+		say("s6sy761: USI03's clock: mux %x, divider %u: %u MHz\n", mux, div + 1, bus.ipclk_mhz);
+	}
 	if (++step >= steps) {
 		goto out;
 	}
@@ -405,15 +610,17 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 		uint32_t x = (uint32_t)answer[0] << 8 | answer[1], y = (uint32_t)answer[2] << 8 | answer[3];
 
 		say("s6sy761: panel: %u x %u, %u TX x %u RX channels\n", x, y, answer[8], answer[9]);
-		if (x > 1 && y > 1) {
+		if (x > 1 && y > 1 && !y771) {
 			res_x = x, res_y = y;
 		}
+		/* (the S10's y771 reports 0-4095 on both axes: the live device tree's sec,max_coords 0x1000; kept) */
 	}
 	if (++step >= steps) {
 		goto out;
 	}
 
 	say("s6sy761: step 5: sense on, the event queue emptied\n");
+	set_touch_function("step 5");
 	if ((error = chip_write(CMD_SENSE_ON, NULL, 0)) != 0) {
 		say("s6sy761: sense on failed (%x)\n", error);
 		goto out;
@@ -430,22 +637,47 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 		PE_parse_boot_argn("fb_dpp", &dpp, sizeof(dpp));
 		touch_aspect = aspect && dpp;
 	}
-	say("s6sy761: step 6: watching the IRQ pin every %u ms; the coordinates are 0-%u x 0-%u\n", POLL_MS, res_x - 1,
-	    res_y - 1);
-	for (unsigned tick = 1;; tick++) {
+	say("s6sy761: step 6: watching the IRQ pin every %u ms, every %u us while touched; the coordinates are 0-%u x 0-%u\n", POLL_MS, POLL_ACTIVE_US,
+	    res_x - 1, res_y - 1);
+	uint64_t minute_at = mach_absolute_time(), active_until = 0, minute, active;
+
+	nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &minute);
+	nanoseconds_to_absolutetime((uint64_t)ACTIVE_MS * NSEC_PER_MSEC, &active);
+	uint64_t lift_hold;
+
+	nanoseconds_to_absolutetime((uint64_t)LIFT_HOLD_MS * NSEC_PER_MSEC, &lift_hold);
+	for (;;) {
+		uint64_t now;
+		bool any = false;
+
 		for (int rounds = 0; rounds < 4 && irq_low(); rounds++) {
 			read_events();
+			any = true;
 		}
-		if (tick % MINUTE_TICKS == 0) {
-			say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x)\n", stats.downs,
-			    stats.events, bus.transfers, bus.errors, bus.last_error);
+		now = mach_absolute_time();
+		lift_timeouts(now, lift_hold);
+		for (int f = 0; f < FINGERS && !any; f++) {
+			any = finger_down[f];
+		}
+		if (any) {
+			active_until = now + active;
+		}
+		if (now - minute_at >= minute) {
+			minute_at = now;
+			say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x); lift steps held %llu, "
+			    "dropped at a release %llu\n", stats.downs, stats.events, bus.transfers, bus.errors, bus.last_error,
+			    lift_held_count, lift_dropped_count);
 		}
 		if (bus.errors >= 1000 && bus.errors * 2 > bus.transfers) {
 			say("s6sy761: more than half of %llu transfers have failed: giving up\n", bus.transfers);
 			all_up();               /* (no finger left down for good) */
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		if (now < active_until) {
+			delay_for_interval(POLL_ACTIVE_US, NSEC_PER_USEC);
+		} else {
+			delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		}
 	}
 out:
 	if (step < 6 && steps < 6) {
@@ -463,11 +695,29 @@ hakios_s6sy761_init(void)
 	if (!PE_parse_boot_argn("s6sy761", &enabled, sizeof(enabled)) || enabled == 0) {
 		return;
 	}
+	if (enabled == 2) {
+		/* the Galaxy S10 (see "where things are") */
+		y771 = true;
+		ALIVE_PA = 0x15850000UL;
+		GPA1 = 0x020;
+		bus.name = "s6sy761 (S10 y771)";
+		bus.usi_mode_pa = 0x1042101C;           /* PERIC0 USI system register 0x10421000 + 0x1C: USI03 */
+		bus.gates[0] = 0x2008, bus.gates[1] = 0x2038, bus.gates[2] = 0x209C, bus.gates[3] = 0x20A0, bus.ngates = 4;
+		bus.qch = 0x303C, bus.mux = 0x01E0;     /* the divider stays at +0x1810 */
+		bus.ipclk_mhz = 0;                      /* from the CMU at step 1 */
+		ldo_cycles = 0;                         /* never the PMIC on this phone */
+	}
 	PE_parse_boot_argn("s6sy761_steps", &steps, sizeof(steps));
 	PE_parse_boot_argn("s6sy761_ldo", &ldo_cycles, sizeof(ldo_cycles));
+	PE_parse_boot_argn("s6sy761_lift", &lift_filter, sizeof(lift_filter));
 	PE_parse_boot_argn("s6sy761_ipclk", &bus.ipclk_mhz, sizeof(bus.ipclk_mhz));
-	if (steps == 0 || bus.ipclk_mhz < 26 || bus.ipclk_mhz > 400) {
+	if (steps == 0 || (bus.ipclk_mhz != 0 && (bus.ipclk_mhz < 26 || bus.ipclk_mhz > 400))) {
 		return;
+	}
+	/* b1v126: the S10's first 300 events traced by default (raw and decoded, with their times): what a lift looks like
+	 * on the y771, to find where "the touch stays a moment after the finger is lifted" is (s6sy761_trace=0: none) */
+	if (y771) {
+		trace_left = 300;
 	}
 	PE_parse_boot_argn("s6sy761_trace", &trace_left, sizeof(trace_left));
 	{

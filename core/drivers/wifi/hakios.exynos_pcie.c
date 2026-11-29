@@ -60,6 +60,8 @@
  * (Silicium's starlte.dts: pcie0@116A0000, wlan, cfg_wlanen, wlan_host_wake, pcie0_clkreq, pcie0_perst, pcie_wake).
  */
 #include <kern/clock.h>
+#include <kern/misc_protos.h>
+#include <machine/machine_routines.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -85,6 +87,13 @@ say(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	loader_log_line(line);
+	/*
+	 * (the run's end calls this from loader_return, interrupts off: the console asserts there and the run panicked
+	 * into a reset instead of going back to the loader. The loader's log has the line either way.)
+	 */
+	if (!ml_get_interrupts_enabled()) {
+		return (int)strlen(line);
+	}
 	return printf("%s", line);
 }
 
@@ -197,6 +206,7 @@ static const struct { uint16_t off; const char *name; } qchs[] = {
 
 static vm_offset_t elbi, phy, pcs, sysreg, dbi, cfg, pmu, cmu, cmu_top, peric0, fsys1, alive;
 static bool linked;
+static bool adopted;           /* the Exynos 9820's link, trained by its UEFI (below, adopted_thread()) */
 static bool reg_on;            /* WLAN_REG_ON driven high by this run (step 2), until put back */
 
 static inline uint32_t
@@ -973,6 +983,121 @@ out:
 }
 
 /*
+ * ---- The Galaxy S10 family (Exynos 9820, loader_platform=beyond*): a link its UEFI has trained -------------------
+ * The exynos-woa UEFI (Beyond0LtePcieDxe, notes/m12-wifi-m1.md there) does steps 1 to 5 itself: clocks, WLAN_EN
+ * (gpg0-5) and PERST#, the PHY, the link (Gen1), the iATU (region 1: type 0 configuration of 1:00.0 at 0x14FFE000;
+ * region 0: memory 0x14000000, 16 MB less 64 KB, identity) and the BCM4375's BARs (0: 0x14000000, 64 KB; 2:
+ * 0x14400000, 4 MB). Here the link is checked (ELBI RDLH, the same offset as the 9810's), the endpoint read through
+ * that window, its BARs read back and sized, its memory decoding turned on, and it is handed to brcmfmac. The
+ * PCIe SysMMU (0x13C20000) is left in its reset state, a bypass (Windows' driver runs DMA through it so). Only
+ * with boot-arg wifi_pcie=6 or more; wifi_pcie=5 stops before the hand-over.
+ */
+#define E9820_ELBI_PA   0x13ED0000UL
+#define E9820_DBI_PA    0x13F00000UL
+#define E9820_CFG_PA    0x14FFE000UL
+#define E9820_MEM_PA    0x14000000UL
+#define E9820_MEM_SIZE  0x00FF0000UL
+
+static bool
+adopted_enumerate(void)
+{
+	uint32_t id, class, command;
+	bool placed = false;
+
+	id = cfg_rd(0x00);
+	class = cfg_rd(0x08);
+	if ((id & 0xffff) == 0xffff || id == 0) {
+		say("exynos_pcie: 9820: nothing answers at 1:00.0 (%08x): the UEFI's PCIe bring-up did not run?\n", id);
+		return false;
+	}
+	say("exynos_pcie: 9820: 1:00.0 is %04x:%04x%s, class %06x rev %02x\n", id & 0xffff, id >> 16,
+	    (id & 0xffff) == BCM_VENDOR ? " (Broadcom)" : " (NOT Broadcom)", class >> 8, class & 0xff);
+	command = cfg_rd(0x04) & 0xffff;
+	cfg_wr(0x04, command & ~0x6u);          /* decoding and mastering off while the BARs are sized */
+	for (unsigned b = 0; b < 6; b++) {
+		uint32_t off = 0x10 + 4 * b, was = cfg_rd(off), was_hi = 0, lo, hi = 0xffffffffu;
+		bool is64 = (was & 0x7) == 0x4;
+		uint64_t at, size;
+
+		cfg_wr(off, 0xffffffffu);
+		lo = cfg_rd(off);
+		cfg_wr(off, was);
+		if (is64 && b < 5) {
+			was_hi = cfg_rd(off + 4);
+			cfg_wr(off + 4, 0xffffffffu);
+			hi = cfg_rd(off + 4);
+			cfg_wr(off + 4, was_hi);
+		}
+		if (lo != 0 && !(was & 1)) {
+			size = ~(((uint64_t)hi << 32) | (lo & ~0xfu)) + 1;
+			if (!is64) {
+				size &= 0xffffffffu;
+			}
+			at = ((uint64_t)was_hi << 32) | (was & ~0xfu);
+			if (size != 0 && at >= E9820_MEM_PA && at + size <= E9820_MEM_PA + E9820_MEM_SIZE) {
+				bar_address[b] = at;
+				bar_size[b] = size;
+				placed = true;
+				say("exynos_pcie: 9820: BAR%u at %#llx, %#llx bytes (the UEFI's)\n", b, at, size);
+			} else {
+				say("exynos_pcie: 9820: BAR%u at %#llx, %#llx bytes: NOT in the window, not used\n", b, at, size);
+			}
+		}
+		if (is64) {
+			b++;
+		}
+	}
+	cfg_wr(0x04, command);
+	return placed;
+}
+
+static void
+adopted_thread(void *arg, __unused wait_result_t wr_)
+{
+	uint32_t steps = (uint32_t)(uintptr_t)arg, state;
+
+	elbi = ml_io_map(E9820_ELBI_PA, 0x1000);
+	dbi = ml_io_map(E9820_DBI_PA, 0x1000);
+	cfg = ml_io_map(E9820_CFG_PA, CFG_SIZE);
+	if (elbi == 0 || dbi == 0 || cfg == 0) {
+		say("exynos_pcie: 9820: the registers cannot be mapped\n");
+		goto out;
+	}
+	state = rd(elbi, ELBI_RDLH_LINKUP);
+	say("exynos_pcie: 9820: wifi_pcie=%u: the link the UEFI trained: ELBI RDLH %08x (LTSSM %#x; 0x0D-0x14 is a link), "
+	    "root port link status %04x\n", steps, state, state & 0x1f, rd(dbi, DBI_LNKCTL) >> 16);
+	if ((state & 0x1f) < 0x0d || (state & 0x1f) > 0x14) {
+		say("exynos_pcie: 9820: NO LINK: nothing more is done (is BEYOND0LTE_PCIE_WLAN on in this UEFI?)\n");
+		goto out;
+	}
+	linked = true;          /* (DBI reads need no guard) */
+	adopted = true;
+	if (!adopted_enumerate() || steps < 6) {
+		goto out;
+	}
+	say("exynos_pcie: 9820: 1:00.0's memory decoding on; the endpoint handed to the radio's driver (brcmfmac=N)\n");
+	cfg_wr(0x04, (cfg_rd(0x04) & 0xffffu) | 0x2u);
+	handed_over = true;
+	hakios_brcmfmac_start();
+out:
+	thread_terminate(current_thread());
+}
+
+/* at the run's end: the chip may not master the bus any more (its rings are in memory the loader reuses) */
+static void
+adopted_quiesce(void)
+{
+	if (handed_over) {
+		wr(elbi, ELBI_IRQ_EN_PULSE, 0);
+		wr(elbi, ELBI_IRQ_PULSE, rd(elbi, ELBI_IRQ_PULSE));
+		cfg_wr(0x04, cfg_rd(0x04) & 0xfff9u);
+		say("exynos_pcie: at the run's end: 1:00.0's bus mastering and decoding off (command %04x)\n",
+		    cfg_rd(0x04) & 0xffff);
+	}
+	adopted = false;
+}
+
+/*
  * On the way back to the loader (loader_return(), a panic's way out too: one processor left, no lock taken): the chip held
  * in reset and its power off, PERST# low then WLAN_REG_ON low, as the stopping path above does -- if this run powered it.
  * From step 2 on the steps leave it powered "until the run ends", and with its firmware up (brcmfmac=3 and on) it is a bus
@@ -983,6 +1108,10 @@ out:
 void
 hakios_exynos_pcie_quiesce(void)
 {
+	if (adopted) {
+		adopted_quiesce();
+		return;
+	}
 	if (!reg_on || peric0 == 0 || fsys1 == 0) {
 		return;
 	}
@@ -1005,6 +1134,16 @@ hakios_exynos_pcie_init(void)
 
 	if (!PE_parse_boot_argn("wifi_pcie", &steps, sizeof(steps)) || steps == 0) {
 		return;
+	}
+	{
+		char platform[32] = "";
+
+		if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) && strncmp(platform, "beyond", 6) == 0) {
+			if (kernel_thread_start(adopted_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+			return;         /* the Galaxy S10 family: the Exynos 9820's PCIe, as its UEFI left it */
+		}
 	}
 	if (pe_arm_get_soc_base_phys() != 0x10000000) {
 		return;                 /* not the Exynos 9810 */

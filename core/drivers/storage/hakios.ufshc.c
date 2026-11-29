@@ -360,7 +360,14 @@ struct ufshc_soc {
 	uint32_t default_step;                  /* own mode: ufs_native_step= when none is given (1 look ... 5 all) */
 	uint64_t dma_lo, dma_hi;                /* where UEFI's descriptors can be (followed only there); 0, 0: anywhere */
 	uint64_t carve_pa, carve_size;          /* own mode's memory: physical memory XNU does not manage; 0: XNU's own */
+	bool carve_loader;                      /* ... the loader's instead, below 4 GB (hakios_ufshc_carve(): the S10's) */
+	bool carve_cached;                      /* ... mapped cached, when the SoC's DMA is coherent (coh_pa says so) */
+	bool prd_fixed;                         /* prd_entry is a measured fact: never taken from UEFI's descriptors */
+	uint64_t unipro_pa, pma_pa, pmu_phy_pa; /* exynos: the blocks beside the controller, read only (0: not read) */
+	uint64_t coh_pa;                        /* exynos: the system register whose coh_bits say UFS's DMA is coherent */
+	uint32_t coh_bits;
 	uint32_t default_slots;                 /* own mode: requests in flight at once unless ufs_native_slots= says; 0: 15 */
+	bool writes_alone;                      /* own mode: reads share the slots; a write or SYNCHRONIZE CACHE runs alone */
 	bool cnr;                               /* has UTRLCNR below UFSHCI 3.0 (cleared per slot as 3.0's) */
 	const char *(*look)(bool link);         /* own mode: the blocks beside the controller, read only; why not */
 	const char *(*adopt)(void);             /* own mode: the vendor's registers looked at and kept; why not */
@@ -397,6 +404,38 @@ static const struct ufshc_soc hc_socs[] = {
 		 */
 		.default_slots = 1, .cnr = true,
 		.look = exynos_look, .adopt = exynos_adopt, .nexus = exynos_nexus, .give_back = exynos_give_back,
+		.unipro_pa = 0x11110000ULL, .pma_pa = 0x11124000ULL, .pmu_phy_pa = 0x14060724ULL,
+		.coh_pa = 0x11010700ULL, .coh_bits = 0x300u,
+	},
+	{
+		/*
+		 * The Galaxy S10's (beyond1lte, under the exynos-woa UEFI). The same Samsung UFSHCI 2.1 with the same vendor
+		 * registers at the same offsets as the 9810's; its addresses from the S10's Android device tree
+		 * (LineageOS android_kernel_samsung_exynos9820, exynos9820.dts, the ufs node: HCI 0x13D60000, vendor
+		 * 0x13D61100, UniPro 0x13D50000, ufs-phy 0x13D64000, ufs-io-coherency 0x13C10700 bits 22-23), the same
+		 * ones exynos-woa's Windows driver (drivers/Exynos9820Ufs, read for facts) verified on the S10e. Its DMA is
+		 * coherent there (dma-coherent; UEFI sets the bits): that driver's buffers went from uncached (~110 MB/s of
+		 * copying) to cached RAM below 4 GB, no cache maintenance, ~560 MB/s for 1 MB reads. Here: the loader's 4 MB
+		 * below 4 GB (all of XNU's RAM is above), mapped cached when the bits are set; 256 KB a slot (64 entries of
+		 * 4 KB). One request at a time to begin with, as on the S9 -- and so it ran to b1v084: "at most 1 in flight",
+		 * 8814 waits for the one slot in a run, 22 s of them summed, the volume's helpers (apfs: 4 threads on a
+		 * request of many pieces) and every page fault taking turns.
+		 * Four reads at once now, writes alone (writes_alone): as exynos-woa runs this controller on the S10
+		 * (notes/ufs-async-plan.md w46: UFS_MAX_SLOTS 4, a slot's own descriptor, command descriptor and 256 KB of
+		 * coherent RAM, the UPIU task tag the slot, UTRLCLR a one at the slot's bit, the nexus type per slot bit;
+		 * reads only in parallel, writes and everything else after every slot is drained, in one slot; 1 MB reads
+		 * 555 MB/s, four concurrent hash checks of the disk all the same). Each of those is so here already
+		 * (hc_ring(), hc_finish(), exynos_nexus()); ufs_native_slots=1 is how it was.
+		 */
+		.name = "exynos9820", .pa = 0x13D60000, .size = 0x200, .vs_pa = 0x13D61100, .vs_size = 0x200,
+		.prdt_bytes = true, .prd_entry = 128, .prd_max = 4096, .rsp_offset = 1024, .rsp_length = 1024,
+		.prdt_offset = 2048, .clear_with_ones = true, .dma32 = true, .slot_buffer = 256u << 10,
+		.default_step = 1, .dma_lo = 0, .dma_hi = 0x100000000ULL,
+		.carve_loader = true, .carve_cached = true, .prd_fixed = true,
+		.default_slots = 4, .writes_alone = true, .cnr = true,
+		.look = exynos_look, .adopt = exynos_adopt, .nexus = exynos_nexus, .give_back = exynos_give_back,
+		.unipro_pa = 0x13D50000ULL, .pma_pa = 0x13D64000ULL, .pmu_phy_pa = 0,
+		.coh_pa = 0x13C10700ULL, .coh_bits = 0x00C00000u,
 	},
 };
 #define SOC_SHARED          (&hc_socs[1])       /* the one shared mode knows: the POCO's */
@@ -486,13 +525,15 @@ static uint32_t hc_uefi_ie, hc_uefi_rsr;
 static struct ufshc_unit hc_units[UFSHC_LUNS];
 static uint32_t hc_step = 5, hc_stopped_at;     /* ufs_native_step=: how far own mode goes; where it stopped as asked */
 static uint64_t hc_writes, hc_write_bytes, hc_protocol_errors;
-static char hc_take_why[160];                   /* ufs=3: why own mode was not taken (ufshc_take_why) */
+static char hc_take_why[256];                   /* ufs=3: why own mode was not taken (ufshc_take_why) */
 static const uint8_t *hc_layout_ref;            /* ufs=3: the loader's blocks 0.. of its unit 0 (ufshc_take) */
 static uint32_t hc_layout_ref_blocks;
 
 static LCK_GRP_DECLARE(hc_lck_grp, "hakios-ufshc");
 static LCK_MTX_DECLARE(hc_lock, &hc_lck_grp);
 static LCK_MTX_DECLARE(hc_ctl_lock, &hc_lck_grp);       /* own mode: slot 0, one control command at a time */
+/* writes_alone: reads hold it shared, a write or SYNCHRONIZE CACHE exclusive (taken before hc_lock and hc_ctl_lock) */
+static LCK_RW_DECLARE(hc_gate, &hc_lck_grp);
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_requests,
@@ -646,13 +687,15 @@ hc_dma_sync(const volatile void *p, size_t bytes)
 #define EXY_CLKSTOP_MPHY_APB    (1u << 3)
 
 /* the blocks beside the controller, read and never written here */
-#define EXY_UNIPRO_PA           0x11110000ULL   /* the ufs node's third reg, 32 KB */
+/* (each SoC's: hc_soc->unipro_pa, pma_pa, pmu_phy_pa, coh_pa and coh_bits; the 9810's 0x11110000, 0x11124000,
+ * 0x14060724 (PMU UFS_PHY_CONTROL, bit 0 the isolation bypassed), 0x11010700 (SYSREG_FSYS0) bits 8-9) */
+#define EXY_UNIPRO_PA           (hc_soc->unipro_pa)     /* the ufs node's third reg, 32 KB */
 #define EXY_UNIPRO_SIZE         0x8000
-#define EXY_PMA_PA              0x11124000ULL   /* ufs-phy, 2 KB: the M-PHY's PMA */
+#define EXY_PMA_PA              (hc_soc->pma_pa)        /* ufs-phy, 2 KB: the M-PHY's PMA */
 #define EXY_PMA_SIZE            0x800
-#define EXY_PMU_PHY_PA          0x14060724ULL   /* ufs-phy-sys: PMU UFS_PHY_CONTROL, bit 0 the isolation bypassed */
-#define EXY_SYSREG_COH_PA       0x11010700ULL   /* ufs-io-coherency: SYSREG_FSYS0, bits 8-9 */
-#define EXY_SYSREG_COH_BITS     0x300u
+#define EXY_PMU_PHY_PA          (hc_soc->pmu_phy_pa)
+#define EXY_SYSREG_COH_PA       (hc_soc->coh_pa)
+#define EXY_SYSREG_COH_BITS     (hc_soc->coh_bits)
 #define UNIP_COMP_VERSION       0x0000
 #define UNIP_COMP_INFO          0x0004
 #define UNIP_LINKSTARTUP_CNF    0x7854
@@ -684,7 +727,7 @@ exy_peek(uint64_t pa)
 static const char *
 exynos_look(bool link)
 {
-	uint32_t pmu = exy_peek(EXY_PMU_PHY_PA), coh = exy_peek(EXY_SYSREG_COH_PA);
+	uint32_t pmu = EXY_PMU_PHY_PA != 0 ? exy_peek(EXY_PMU_PHY_PA) : 1, coh = exy_peek(EXY_SYSREG_COH_PA);
 	uint32_t gpio = vs_read(EXY_GPIO_OUT), stop = vs_read(EXY_CLKSTOP_CTRL), force = vs_read(EXY_FORCE_HCS);
 	uint32_t cnt = vs_read(EXY_1US_TO_CNT_VAL), v2p1 = vs_read(EXY_V2P1_CTRL);
 
@@ -1886,7 +1929,7 @@ hc_give(struct hc_slot *s)
  * once as are free (at least one), the wanted bytes copied out of each as it is done.
  */
 static int
-hc_rw(uint8_t lun, uint64_t offset, uint8_t *buf, uint64_t len, bool write)
+hc_rw_gated(uint8_t lun, uint64_t offset, uint8_t *buf, uint64_t len, bool write)
 {
 	struct {
 		struct hc_slot *slot;
@@ -1895,6 +1938,7 @@ hc_rw(uint8_t lun, uint64_t offset, uint8_t *buf, uint64_t len, bool write)
 		uint8_t *to;
 	} q[SLOTS];
 	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
+	uint32_t depth = write && hc_soc->writes_alone ? 1 : SLOTS;     /* (writes_alone: a write one slot at a time) */
 	int error = 0;
 
 	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
@@ -1905,7 +1949,7 @@ hc_rw(uint8_t lun, uint64_t offset, uint8_t *buf, uint64_t len, bool write)
 	}
 	while ((len > 0 && error == 0) || head != tail) {
 		/* as many more as there are free slots (and one, waiting for it, if none is in flight) */
-		while (len > 0 && error == 0 && tail - head < SLOTS) {
+		while (len > 0 && error == 0 && tail - head < depth) {
 			uint64_t first = offset / BLOCK, skip = offset % BLOCK;
 			uint64_t blocks = (skip + len + BLOCK - 1) / BLOCK, take;
 			struct hc_slot *s = hc_take(head == tail);
@@ -1985,6 +2029,24 @@ hc_rw(uint8_t lun, uint64_t offset, uint8_t *buf, uint64_t len, bool write)
 		}
 	}
 	return error;
+}
+
+static int
+hc_rw(uint8_t lun, uint64_t offset, uint8_t *buf, uint64_t len, bool write)
+{
+	int e;
+
+	if (hc_mode != HC_OWN || hc_soc == NULL || !hc_soc->writes_alone) {
+		return hc_rw_gated(lun, offset, buf, len, write);
+	}
+	if (write) {
+		lck_rw_lock_exclusive(&hc_gate);
+	} else {
+		lck_rw_lock_shared(&hc_gate);
+	}
+	e = hc_rw_gated(lun, offset, buf, len, write);
+	lck_rw_done(&hc_gate);
+	return e;
 }
 
 int
@@ -2139,7 +2201,13 @@ ufshc_sync(void)
 	if (!hc_dirty) {
 		return 0;
 	}
+	if (hc_soc->writes_alone) {
+		lck_rw_lock_exclusive(&hc_gate);        /* (every read drained first, as exynos-woa runs it) */
+	}
 	e = hc_scsi0(hc_pol.w_lun, sync10, sizeof(sync10), 0, NULL, "SYNCHRONIZE CACHE", false);
+	if (hc_soc->writes_alone) {
+		lck_rw_done(&hc_gate);
+	}
 	if (e == 0) {
 		hc_dirty = false;
 	}
@@ -3088,7 +3156,12 @@ hc_look_uefi(uint64_t list_pa, uint32_t nutrs)
 		 * all zero is one UEFI left unused (ro6: a table of 256 bytes, one entry used, fifteen zero) and is
 		 * not counted. A single-entry read cannot tell 16 from 128 apart; the layout read (two entries) does.
 		 */
-		for (unsigned c = 0; c < (soc->prdt_bytes ? 2u : 1u); c++) {
+		/*
+		 * (prd_fixed, the S10's: 128, as exynos-woa measured on the 9820 -- one 4 KB entry per FMP data unit, and an
+		 * entry of another size raises HOST_FATAL. UEFI's one-entry reads there (PRDT length 128) also add up with
+		 * 16-byte entries, the rest zero, and the first try below took 16: b1v060's layout read failed on it.)
+		 */
+		for (unsigned c = soc->prd_fixed ? 1u : 0u; c < (soc->prdt_bytes ? 2u : 1u); c++) {
 			stride = soc->prdt_bytes ? (c == 0 ? 16 : soc->prd_entry) : 16;
 			entries = soc->prdt_bytes ? (prd_len % stride == 0 ? prd_len / stride : 0) : prd_len;
 			sum = 0;
@@ -3130,6 +3203,22 @@ hc_look_uefi(uint64_t list_pa, uint32_t nutrs)
 	return verdict;
 }
 
+/*
+ * The loader's memory for own mode (the S10's: 4 MB below 4 GB, EfiReservedMemoryType, published in its page as
+ * native.area_pa with no controller named; hakios.ufs.c hands it here before ufs=3 starts). 0: none.
+ */
+static uint64_t hc_loader_carve_pa, hc_loader_carve_size;
+
+void hakios_ufshc_carve(uint64_t pa, uint64_t size);
+void
+hakios_ufshc_carve(uint64_t pa, uint64_t size)
+{
+	hc_loader_carve_pa = pa;
+	hc_loader_carve_size = size;
+}
+
+extern vm_offset_t hakios_physmap_cached(uint64_t pa, uint64_t bytes);
+
 /* this kernel's memory the controller reaches: physically contiguous, below 4 GB if it must be */
 static vm_offset_t
 hc_dma_alloc(vm_size_t size, uint64_t *pa, bool dma32)
@@ -3138,24 +3227,33 @@ hc_dma_alloc(vm_size_t size, uint64_t *pa, bool dma32)
 	ppnum_t max = dma32 ? (ppnum_t)((4ULL << 30) >> PAGE_SHIFT) - 1 : 0;
 
 	size = round_page(size);
-	if (hc_soc->carve_size != 0) {
+	if (hc_soc->carve_size != 0 || hc_soc->carve_loader) {
 		/* the SoC's memory outside XNU's RAM (the S9's: see UFSHC_S9_MEM_PA), handed out in order, never given back */
 		static vm_offset_t carve_va;
 		static uint64_t carve_used;
-		uint64_t lo = hc_soc->carve_pa, n = hc_soc->carve_size;
+		static bool carve_coherent;
+		uint64_t lo = hc_soc->carve_loader ? hc_loader_carve_pa : hc_soc->carve_pa;
+		uint64_t n = hc_soc->carve_loader ? hc_loader_carve_size : hc_soc->carve_size;
 
 		if (carve_va == 0) {
+			if (n == 0) {
+				hc_say("ufs: own: no memory from the loader for the controller (an older loader?)\n");
+				return 0;
+			}
 			if (pmap_valid_address(lo) || pmap_valid_address(lo + n - 1) || (dma32 && lo + n > (4ULL << 30))) {
 				hc_say("ufs: own: memory %llx-%llx: XNU's RAM, or not below 4 GB: not used\n", lo, lo + n - 1);
 				return 0;
 			}
-			carve_va = hakios_physmap_wc(lo, n);
+			/* cached only where the SoC's DMA is coherent with the processors' caches, as its register says now */
+			carve_coherent = hc_soc->carve_cached && hc_soc->coh_pa != 0 &&
+			    (exy_peek(hc_soc->coh_pa) & hc_soc->coh_bits) == hc_soc->coh_bits;
+			carve_va = carve_coherent ? hakios_physmap_cached(lo, n) : hakios_physmap_wc(lo, n);
 			if (carve_va == 0) {
 				hc_say("ufs: own: memory %llx-%llx: could not be mapped\n", lo, lo + n - 1);
 				return 0;
 			}
-			hc_say("ufs: own: memory: %llu KB at %llx, physical memory outside XNU's RAM, mapped write-combined\n",
-			    n >> 10, lo);
+			hc_say("ufs: own: memory: %llu KB at %llx, physical memory outside XNU's RAM, mapped %s\n", n >> 10, lo,
+			    carve_coherent ? "cached (the controller's DMA is coherent)" : "write-combined");
 		}
 		if (carve_used + size > n) {
 			return 0;
@@ -3355,9 +3453,15 @@ hc_layout_read(void)
 	e = hc_scsi0(0, read10, sizeof(read10), sizeof(got), got, "the layout read (READ(10), LUN 0, LBA 0-1)", false);
 	hc_pol.read_luns = saved;
 	if (e != 0) {
+		static char why[160];
+
 		hc_say("ufs: own: layout read: READ(10) of LUN 0's blocks 0-1 failed (%d; OCS %x, doorbell %08x, IS %08x)\n", e,
 		    hc_slots[SLOT_CONTROL].utrd[2] & 0xff, hc_read(UFSHC_UTRLDBR), hc_read(UFSHC_IS));
-		return "the layout read (READ(10) of LUN 0, LBA 0-1, this driver's descriptor) failed";
+		/* (said in the summary too, which the run's last 16 KB of log keep when these lines are long gone) */
+		snprintf(why, sizeof(why), "the layout read (READ(10) of LUN 0, LBA 0-1, this driver's descriptor) failed: "
+		    "error %d, OCS %x, IS %08x, PRDT entries of %u bytes", e, hc_slots[SLOT_CONTROL].utrd[2] & 0xff,
+		    hc_read(UFSHC_IS), hc_soc->prd_entry);
+		return why;
 	}
 	for (uint32_t i = 0; i < sizeof(got); i++) {
 		if (got[i] != hc_layout_ref[i]) {
@@ -3396,7 +3500,7 @@ hc_own_probe(const char *name, uint32_t mode, uint32_t step)
 	}
 	if (hc_soc == NULL) {
 		hc_soc = SOC_SHARED;
-		hc_say("ufs: own: ufs_native_soc=%s: no such controller (pci, sm7325, exynos9810)\n", name);
+		hc_say("ufs: own: ufs_native_soc=%s: no such controller (pci, sm7325, exynos9810, exynos9820)\n", name);
 		return false;
 	}
 	hc_slot_buffer = hc_soc->slot_buffer;
@@ -3464,7 +3568,15 @@ hc_own_probe(const char *name, uint32_t mode, uint32_t step)
 		if (no == NULL) {
 			int verdict = hc_look_uefi(uefi_pa, hc_nutrs);
 
-			if (hc_soc->prdt_bytes && verdict < 0) {
+			if (hc_soc->prdt_bytes && hc_soc->prd_fixed && verdict <= 0) {
+				/*
+				 * (the S10's 9820: 128, measured by exynos-woa. 16 is NOT harmless there: b1v060-63's layout reads on
+				 * 16-byte entries raised HOST_FATAL (IS 00020000) and wedged the controller, UEFI's list never back.
+				 * UEFI's own reads there are in dwords with one 16-byte entry, which says nothing of this mode's.)
+				 */
+				hc_say("ufs: own: UEFI's read does not decide the entry size here; PRDT entries of %u bytes, this SoC's "
+				    "measured size, to be proven by the layout read\n", hc_soc->prd_entry);
+			} else if (hc_soc->prdt_bytes && verdict < 0) {
 				/*
 				 * UEFI's leftovers do not decide (ro6: a read of its whose table this file misread): said, and
 				 * the layout read -- this driver's own READ of LUN 0's blocks 0-1 against the loader's -- does.

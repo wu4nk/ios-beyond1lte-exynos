@@ -37,6 +37,11 @@ driver EXYNOS_DPU
 	help    instead of the processor (fb_dpp=1); with fb_zc=1 the window server's display surfaces are made of its
 	help    pool and scanned out as they are, nothing copied; fps_log=1 reads its refresh count. Off unless asked for
 
+driver S6E3HA9
+	file    bsd/dev/hakios.s6e3ha9.c
+	help    the Galaxy S10's panel brightness through the DSIM's command FIFO: the AOR between S-Boot's and 2 nits, as
+	help    exynos-woa's Windows display driver sets it (kern.hakios.brightness 0-255; on by itself on beyond1lte, s10_panel=0 off)
+
 driver S6E3HA8
 	file    bsd/dev/hakios.s6e3ha8.c
 	help    the Galaxy S9's panel brightness through DSIM0's command FIFO: the gamma worked out from the panel's MTP as

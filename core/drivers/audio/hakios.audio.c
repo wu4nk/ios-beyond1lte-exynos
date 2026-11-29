@@ -366,6 +366,20 @@ static uint64_t in_read;                        /* frames taken from it (one rea
 static bool in_primed;                          /* the reader is IN_KEEP behind; false after it ran dry */
 static uint64_t in_skipped, in_dry;             /* frames skipped, reads that found too little, since begin */
 static volatile uint32_t in_open;               /* the device is open */
+static void (*volatile in_pull)(void);          /* the driver's: what the microphone has made, put now (a read calls it) */
+
+/*
+ * A driver whose own thread may be woken late (the Galaxy S10's: ~85 ms apart under iOS's load, and a reader kept 40 ms
+ * behind then runs dry and starts again: a crackle) gives a function that puts what its DMA has written so far; every
+ * read calls it first, on the audio server's real-time thread. It must be safe against the driver's own thread.
+ */
+void hakios_audio_input_set_pull(void (*pull)(void));
+
+void
+hakios_audio_input_set_pull(void (*pull)(void))
+{
+	in_pull = pull;
+}
 
 void
 hakios_audio_input_put(const int16_t *samples, uint32_t count)
@@ -405,12 +419,17 @@ hakios_audio_input_counts(uint64_t *skipped, uint64_t *dry)
 static int
 input_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	uint64_t written = __atomic_load_n(&in_written, __ATOMIC_ACQUIRE), avail, want;
+	uint64_t written, avail, want;
+	void (*pull)(void) = in_pull;
 	int error = 0;
 
 	if (in_ring == NULL || uio_resid(uio) < 2) {
 		return 0;
 	}
+	if (pull != NULL) {
+		pull();
+	}
+	written = __atomic_load_n(&in_written, __ATOMIC_ACQUIRE);
 	want = (uint64_t)uio_resid(uio) / 2;
 	avail = written - in_read;
 	if (avail > IN_MOST) {

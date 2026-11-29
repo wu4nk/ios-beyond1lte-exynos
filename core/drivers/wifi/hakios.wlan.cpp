@@ -41,6 +41,7 @@
 #include <libkern/c++/OSNumber.h>
 
 extern "C" void HakiosWLANStart(const char * interface, const uint8_t * address);
+extern "C" void loader_log_line(const char * line);
 
 class IONetworkController : public IOService
 {
@@ -129,6 +130,7 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 		OSSafeReleaseNULL(node);
 		OSSafeReleaseNULL(match);
 		IOLog("HakiosWLAN: cannot create the services\n");
+		loader_log_line("HakiosWLAN: cannot create the services\n");
 		return;
 	}
 	if ((mac = OSData::withBytes(address, 6)) != NULL) {
@@ -140,11 +142,13 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 	}
 	controller->setProperty("IOBuiltin", true);
 	OSSafeReleaseNULL(match);
+	bool node_found = node != NULL;
 	controller = (IO80211Controller *) publish(controller, node != NULL ? node : platform, "HakiosWLANController");
 	OSSafeReleaseNULL(node);
 	if (controller == NULL) {
 		wlan->release();
 		IOLog("HakiosWLAN: the controller did not start\n");
+		loader_log_line("HakiosWLAN: the controller did not start\n");
 		return;
 	}
 
@@ -164,7 +168,10 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 	wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
 	if (publish(wlan, controller, "HakiosWLAN") == NULL) {
 		IOLog("HakiosWLAN: the service did not start\n");
+		loader_log_line("HakiosWLAN: the service did not start\n");
 	} else {
+		loader_log_line(node_found ? "HakiosWLAN: controller and interface published, under the device tree's wlan\n" :
+		    "HakiosWLAN: controller and interface published, under the platform (no wlan node)\n");
 		wlan->release();
 	}
 	controller->release();

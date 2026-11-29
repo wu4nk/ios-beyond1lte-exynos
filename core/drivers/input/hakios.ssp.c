@@ -62,6 +62,24 @@
  *   CHUB domain  PMU 0x14060000: CHUB_CONFIGURATION +0x4080, CHUB_STATUS +0x4084 ([3:0] 0xF = on); Samsung's S9 never
  *                switches it (no power domain in its tree for it), so it is on as the boot left it, or this stops
  *
+ * The Galaxy S10 (beyond1lte, Exynos 9820; on by default there, all six steps, s10_shub=0 leaves it off; its own
+ * device tree, spi@10970000 / BCM4773@0, and Samsung's S10 kernel, drivers/sensorhub/brcm/ with beyond1lte_defconfig):
+ * the same BCM4775 B0 and the same protocol, but no CHUB on the way:
+ *   SPI          spi@10970000 = USI16_USI of PERIC1, mode 3, at most 25 MHz, nSS gph0-3 function 2; its USI mode word
+ *                usi@10821048 (usi_16). Clocks CMU_PERIC1 0x10800000 (cmucal-sfr.c): RSTNSYNC_CLK_PERIC1_OSCCLK +0x2018,
+ *                RSTNSYNC_CLK_PERIC1_USI16_USI +0x2080, USI16_USI IPCLK +0x2108 and PCLK +0x210C, Q-channel +0x3070,
+ *                DIV_CLK_PERIC1_USI16_USI +0x1830, PLL_CON0_MUX_CLKCMU_PERIC1_USI16_USI_USER +0x02A0 (bit 4: the
+ *                PERIC1 IP branch, else the 26 MHz oscillator); the divider is chosen from what the mux was left at
+ *   pins         gph0-0..3 of PERIC1's GPIO (0x10830000, bank +0xE0; spi17-bus, spi17-cs-func: function 2, no pull);
+ *                MCU_REQ gpg4-1 (output) and MCU_RESP gpg4-2 (input) of PERIC0's GPIO (0x10430000, bank +0xE0);
+ *                NSTDBY gpg0-2 of PERIC0's, as on the S9; HOST_REQ gpa1-7, AP_SLEEP gpa0-5, SHUB_INT gpa4-0 of ALIVE's
+ *                GPIO (0x15850000: gpa0 +0x00, gpa1 +0x20, gpa4 +0x80)
+ *   supply       vdd_mcu_1p8 is LDO21M of the S2MPS19, regulator-always-on: never touched here (and the S9's LDO37 is
+ *                another PMIC's register: the console's "ldo"/"ldos" say no on the S10)
+ *   firmware     bcm_sensorhub_a1 of r_os/bbd_patch_file_beyond.h (the one get_patch_version() picks for
+ *                ap_type 1 at hw_rev 26, this phone's androidboot.revision), 486 writes, 0x00800000-0x0086bd5c, the same
+ *                PatchAddress 0x00800161; the sensors' formation: accelerometer at 4, magnetometer at 7
+ *
  * The protocol, layer by layer, is drivers/input/hakios.bcm_shub.h (checked on a computer by tools/bcm_shub_test.c);
  * how the chip is driven:
  *   SSI      every exchange: MCU_REQ high, MCU_RESP waited for (up to 100 ms, MCU_REQ pulsed every 20 polls), then while
@@ -148,12 +166,12 @@ say(const char *format, ...)
 #define  CHUB_GPIO_QCH          0x3028
 #define GPIO_CHUB_PA            0x13A80000UL
 #define  BANK_GPH0              0x00
-#define  PIN_MCU_RESP           4
-#define  PIN_MCU_REQ            5
-#define GPIO_ALIVE_PA           0x14050000UL
-#define  BANK_GPA0              0x20
-#define  BANK_GPA1              0x40
-#define  BANK_GPA4              0xC0
+/* where MCU_RESP / MCU_REQ are: CHUB's gph0-4/-5 on the S9, PERIC0's gpg4-2/-1 on the S10 (set by hakios_ssp_init) */
+static uint32_t BANK_MCU = BANK_GPH0, PIN_MCU_RESP = 4, PIN_MCU_REQ = 5;
+static uint32_t GPIO_ALIVE_PA = 0x14050000u, BANK_GPA0 = 0x20, BANK_GPA1 = 0x40, BANK_GPA4 = 0xC0;
+static bool s10;
+#define GPIO_PERIC1_PA_S10      0x10830000UL
+#define  BANK_GPH0_S10          0xE0
 #define  PIN_AP_SLEEP           5       /* gpa0 */
 #define  PIN_HOST_REQ           7       /* gpa1 */
 #define  PIN_SHUB_INT           0       /* gpa4 */
@@ -168,7 +186,7 @@ say(const char *format, ...)
 
 /* the device tree's numbers for the hub */
 #define ACC_POSITION            4
-#define MAG_POSITION            5
+static uint8_t MAG_POSITION = 5;        /* the S10's: 7 */
 #define PATCH_ENTRY             0x00800161u     /* <PatchAddress=> of bbd_patch_file_star.h */
 #define PATCH_FILE              "bcm_sensorhub_a1.bin"
 
@@ -206,6 +224,8 @@ static struct hakios_exynos_spi bus = {
 };
 
 static vm_offset_t pmu, cmu_top, cmu_chub, gpio_chub, alive, peric0;
+static vm_offset_t gpio_mcu;            /* MCU_RESP / MCU_REQ's GPIO block: gpio_chub on the S9, peric0 on the S10 */
+static bool div_given;                  /* shub_div= was in the boot-args */
 static uint32_t steps, keep = 1, log_frames, div_ratio = 15, chub_on_ok;
 static uint32_t want_sensors = 0x2b3, period_ms = 20, req_rpc = SHUB_RPC_SENSOR_REQ, req_len = 1;
 static bool powered;
@@ -292,22 +312,25 @@ host_req(void)
 static bool
 mcu_resp(void)
 {
-	return pin_dat(gpio_chub, BANK_GPH0, PIN_MCU_RESP) != 0;
+	return pin_dat(gpio_mcu, BANK_MCU, PIN_MCU_RESP) != 0;
 }
 
 static void
 mcu_req(bool high)
 {
-	pin_set(gpio_chub, BANK_GPH0, PIN_MCU_REQ, high);
+	pin_set(gpio_mcu, BANK_MCU, PIN_MCU_REQ, high);
 }
 
 static void
 look_pins(const char *when)
 {
-	say("shub: %s: gph0 CON %08x PUD %08x DAT %02x (SPI on -0..-3: CON [15:0] 2222); MCU_RESP gph0-4 function %x level "
-	    "%u, MCU_REQ gph0-5 function %x level %u\n", when, rd(gpio_chub, BANK_GPH0), rd(gpio_chub, BANK_GPH0 + 8),
-	    rd(gpio_chub, BANK_GPH0 + 4), pin_con(gpio_chub, BANK_GPH0, PIN_MCU_RESP), pin_dat(gpio_chub, BANK_GPH0,
-	    PIN_MCU_RESP), pin_con(gpio_chub, BANK_GPH0, PIN_MCU_REQ), pin_dat(gpio_chub, BANK_GPH0, PIN_MCU_REQ));
+	uint32_t spi_bank = s10 ? BANK_GPH0_S10 : BANK_GPH0;
+
+	say("shub: %s: gph0 CON %08x PUD %08x DAT %02x (SPI on -0..-3: CON [15:0] 2222); MCU_RESP %s-%u function %x level "
+	    "%u, MCU_REQ %s-%u function %x level %u\n", when, rd(gpio_chub, spi_bank), rd(gpio_chub, spi_bank + 8),
+	    rd(gpio_chub, spi_bank + 4), s10 ? "gpg4" : "gph0", PIN_MCU_RESP, pin_con(gpio_mcu, BANK_MCU, PIN_MCU_RESP),
+	    pin_dat(gpio_mcu, BANK_MCU, PIN_MCU_RESP), s10 ? "gpg4" : "gph0", PIN_MCU_REQ,
+	    pin_con(gpio_mcu, BANK_MCU, PIN_MCU_REQ), pin_dat(gpio_mcu, BANK_MCU, PIN_MCU_REQ));
 	say("shub: %s: HOST_REQ gpa1-7 function %x level %u; AP_SLEEP gpa0-5 function %x level %u; SHUB_INT gpa4-0 function "
 	    "%x level %u; NSTDBY gpg0-2 function %x level %u\n", when, pin_con(alive, BANK_GPA1, PIN_HOST_REQ),
 	    pin_dat(alive, BANK_GPA1, PIN_HOST_REQ), pin_con(alive, BANK_GPA0, PIN_AP_SLEEP),
@@ -326,12 +349,39 @@ chub_clocked(void)
 	return (rd(pmu, CHUB_STATUS) & 0xf) == 0xf && (!(g & GATE_MANUAL) || (g & GATE_ON));
 }
 
+/* the S10: no CHUB, no LDO to look at; the divider for USI16 from what its user mux was left at */
+static bool
+look_s10(void)
+{
+	uint32_t mux;
+
+	if (!hakios_exynos_spi_map(&bus, say)) {
+		return false;
+	}
+	mux = rd(bus.cmu, bus.mux);
+	bus.ipclk_mhz = (mux & 0x10) ? 400 : 26;
+	if (!div_given) {
+		/* the SPI's clock a quarter of its IP clock: at most about 6.5 MHz either way */
+		div_ratio = (mux & 0x10) ? 15 : 0;
+	}
+	say("shub: 1: the S10's hub: USI16's user mux %x (%s), divider ratio %u to be set: SCLK about %u kHz\n", mux,
+	    (mux & 0x10) ? "PERIC1's IP clock, taken as 400 MHz" : "the 26 MHz oscillator", div_ratio + 1,
+	    bus.ipclk_mhz * 1000 / (div_ratio + 1) / 4);
+	look_pins("1");
+	return true;
+}
+
 static bool
 look(void)
 {
-	uint32_t status = rd(pmu, CHUB_STATUS) & 0xf;
+	uint32_t status;
 	uint8_t ldo = 0;
 	int e;
+
+	if (s10) {
+		return look_s10();
+	}
+	status = rd(pmu, CHUB_STATUS) & 0xf;
 
 	say("shub: 1: CHUB's power domain: CONFIGURATION %x STATUS %x (0xf: on); CMU_TOP's clock for CHUB's bus: mux %08x "
 	    "divider %08x gate %08x\n", rd(pmu, CHUB_CONFIGURATION), status, rd(cmu_top, TOP_CHUB_MUX),
@@ -407,6 +457,9 @@ power_on(void)
 {
 	uint8_t ldo = 0;
 
+	if (s10) {
+		goto spi;               /* no CHUB; vdd_mcu_1p8 (LDO21M) is always on */
+	}
 	if (!chub_clocked()) {
 		if (!chub_on_ok || (rd(pmu, CHUB_STATUS) & 0xf) == 0xf || !chub_power_on() || !chub_clocked()) {
 			say("shub: 2: CHUB is off; stopping\n");
@@ -424,13 +477,13 @@ power_on(void)
 		say("shub: 2: LDO37 was off (%02x): on now (%02x); 20 ms\n", ldo, back);
 		sleep_ms(20);
 	}
+spi:
 	bus.div_ratio = div_ratio;
 	hakios_exynos_spi_power(&bus);
 	hakios_exynos_spi_reset(&bus);
-	say("shub: 2: SPI set up: USI00 divider %08x (ratio %u)\n", rd(cmu_chub, CHUB_USI00_DIV),
-	    (rd(cmu_chub, CHUB_USI00_DIV) & 0xf) + 1);
-	pin_input(gpio_chub, BANK_GPH0, PIN_MCU_RESP);
-	pin_output(gpio_chub, BANK_GPH0, PIN_MCU_REQ, false);
+	say("shub: 2: SPI set up: divider %08x (ratio %u)\n", rd(bus.cmu, bus.div), (rd(bus.cmu, bus.div) & 0xf) + 1);
+	pin_input(gpio_mcu, BANK_MCU, PIN_MCU_RESP);
+	pin_output(gpio_mcu, BANK_MCU, PIN_MCU_REQ, false);
 	pin_input(alive, BANK_GPA1, PIN_HOST_REQ);
 	pin_output(alive, BANK_GPA0, PIN_AP_SLEEP, true);
 	pin_output(peric0, BANK_GPG0, PIN_NSTDBY, false);
@@ -1219,6 +1272,14 @@ ssp_init(void)
 		return false;
 	}
 	say("shub: 5: WHOAMI 0x55\n");
+	if (s10) {
+		/* Samsung's initialize_mcu() first tells the hub which phone it is in (ssp-ap-type 1, ssp-ap-rev 1) */
+		b[0] = 1;
+		b[1] = 1;
+		say("shub: 5: the AP's information (type 1, revision 1) %s\n",
+		    ssp_cmd(SSP_AP_INFORMATION, SSP_AP2HUB_WRITE, 0, b, 2) ? "taken" : "NOT taken");
+		memset(b, 0, sizeof(b));
+	}
 	b[0] = ACC_POSITION;
 	b[1] = ACC_POSITION;
 	b[2] = MAG_POSITION;
@@ -1237,6 +1298,23 @@ ssp_init(void)
 	}
 	say("shub: 5: the sensors found: %016llx; firmware revision %u; accelerometer range %u\n", ssp.found, ssp.fw_rev,
 	    ssp.accel_range);
+	if (s10 && (ssp.found & (1ull << SSP_MAG_UNCAL)) != 0) {
+		/*
+		 * the S10's AKM magnetometer (ssp-mag-type 1, magnetic_common.c initialize_magnetic_sensor()): its PDC
+		 * matrix, the device tree's ssp-mag-array, then the saved calibration -- none here (it is on /efs), so
+		 * zeros, as Samsung's sends when that file cannot be read. Without the matrix the hub's heading is not
+		 * corrected for the phone's own fields
+		 */
+		static uint8_t pdc[27] = {
+			0x69, 0x53, 0xba, 0x25, 0x91, 0x0a, 0x00, 0xdb, 0xd3, 0x37, 0x5f, 0xee, 0xe1, 0x19,
+			0x00, 0xa8, 0xff, 0x6c, 0x86, 0x07, 0xbf, 0xfd, 0x5c, 0x63, 0x0a, 0x99, 0x1c,
+		};
+		static uint8_t cal[13];
+
+		say("shub: 5: the magnetometer's matrix (27 bytes) %s, its calibration (13 zeros) %s\n",
+		    ssp_cmd(SSP_MAG_STATIC_MATRIX, SSP_AP2HUB_WRITE, 0, pdc, sizeof(pdc)) ? "taken" : "NOT taken",
+		    ssp_cmd(SSP_MAG_CAL_PARAM, SSP_AP2HUB_WRITE, 0, cal, sizeof(cal)) ? "taken" : "NOT taken");
+	}
 	send_time();
 	return ssp.found != 0;
 }
@@ -1528,19 +1606,30 @@ static void
 shub_thread(void *param, __unused wait_result_t wr)
 {
 	steps = (uint32_t)(uintptr_t)param;
-	say("shub: the S9's sensor hub, %u steps\n", steps);
-	pmu = ml_io_map(PMU_PA, 0x5000);
-	cmu_top = ml_io_map(CMU_TOP_PA, 0x4000);
-	cmu_chub = ml_io_map(CMU_CHUB_PA, 0x4000);
-	gpio_chub = ml_io_map(GPIO_CHUB_PA, 0x1000);
+	say("shub: the %s's sensor hub, %u steps\n", s10 ? "S10" : "S9", steps);
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
-	if (!pmu || !cmu_top || !cmu_chub || !gpio_chub || !alive || !peric0) {
-		say("shub: a block could not be mapped\n");
-		goto out;
-	}
-	if (!hakios_acpm_init(say)) {
-		say("shub: no ACPM: the hub's supply cannot be read\n");
+	if (s10) {
+		/* nothing of CHUB, the PMU or CMU_TOP: the S10's hub is on PERIC1 ("gpio" in the console is its GPIO) */
+		gpio_chub = ml_io_map(GPIO_PERIC1_PA_S10, 0x1000);
+		gpio_mcu = peric0;
+		if (!gpio_chub || !alive || !peric0) {
+			say("shub: a block could not be mapped\n");
+			goto out;
+		}
+	} else {
+		pmu = ml_io_map(PMU_PA, 0x5000);
+		cmu_top = ml_io_map(CMU_TOP_PA, 0x4000);
+		cmu_chub = ml_io_map(CMU_CHUB_PA, 0x4000);
+		gpio_chub = ml_io_map(GPIO_CHUB_PA, 0x1000);
+		gpio_mcu = gpio_chub;
+		if (!pmu || !cmu_top || !cmu_chub || !gpio_chub || !alive || !peric0) {
+			say("shub: a block could not be mapped\n");
+			goto out;
+		}
+		if (!hakios_acpm_init(say)) {
+			say("shub: no ACPM: the hub's supply cannot be read\n");
+		}
 	}
 	if (!look() && !chub_on_ok) {
 		goto out;
@@ -1557,7 +1646,7 @@ out:
 	say("shub: done: %llu bytes read, %llu sent, %u packets, %u refused, %u SPI errors, %u flow-control retries, %u "
 	    "times MCU_RESP did not come; the console's \"sensors\" can look and try again\n", bytes_in, bytes_out,
 	    tl.packets, tl.bad, spi_errors, fc_retries, hello_fails);
-	if (!pmu || !alive) {
+	if (!alive || (!s10 && !pmu)) {
 		thread_terminate(current_thread());
 	}
 	for (;;) {
@@ -1585,6 +1674,8 @@ console_do(void)
 	if (strncmp(a, "pins", 4) == 0) {
 		(void)look();
 		say("sensors: MCU_RESP %u HOST_REQ %u now\n", mcu_resp(), host_req());
+	} else if (s10 && strncmp(a, "ldo", 3) == 0) {
+		say("sensors: not on the S10: its hub's supply is LDO21M of the S2MPS19, always on, and not this PMIC's map\n");
 	} else if (strcmp(a, "ldos") == 0) {
 		char line[200];
 		size_t k = 0;
@@ -1628,9 +1719,9 @@ console_do(void)
 		say("sensors: NSTDBY %u; MCU_RESP %u HOST_REQ %u\n", pin_dat(peric0, BANK_GPG0, PIN_NSTDBY), mcu_resp(),
 		    host_req());
 	} else if (strncmp(a, "req ", 4) == 0) {
-		pin_output(gpio_chub, BANK_GPH0, PIN_MCU_REQ, a[4] == '1');
+		pin_output(gpio_mcu, BANK_MCU, PIN_MCU_REQ, a[4] == '1');
 		delay(2000);
-		say("sensors: MCU_REQ %u; MCU_RESP %u HOST_REQ %u\n", pin_dat(gpio_chub, BANK_GPH0, PIN_MCU_REQ), mcu_resp(),
+		say("sensors: MCU_REQ %u; MCU_RESP %u HOST_REQ %u\n", pin_dat(gpio_mcu, BANK_MCU, PIN_MCU_REQ), mcu_resp(),
 		    host_req());
 	} else if (strcmp(a, "hello") == 0) {
 		bool ok = hello();
@@ -1737,12 +1828,38 @@ void
 hakios_ssp_init(void)
 {
 	uint32_t n = 0;
+	char platform[32] = "";
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("shub", &n, sizeof(n)) || n == 0) {
+	if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) && strcmp(platform, "beyond1lte") == 0) {
+		uint32_t on = 1;
+
+		/* (the S10's boot-args have no room: on by itself, all six steps) */
+		PE_parse_boot_argn("s10_shub", &on, sizeof(on));
+		if (on == 0) {
+			return;
+		}
+		s10 = true;
+		n = 6;
+		PE_parse_boot_argn("shub", &n, sizeof(n));
+		if (n == 0) {
+			return;
+		}
+		bus.name = "shub-spi (S10)";
+		bus.regs_pa = 0x10970000;               /* spi@10970000: USI16_USI of PERIC1 */
+		bus.usi_mode_pa = 0x10821048;           /* usi@10821048, usi_16 */
+		bus.cmu_pa = 0x10800000;                /* CMU_PERIC1 */
+		bus.gates[0] = 0x2018, bus.gates[1] = 0x2080, bus.gates[2] = 0x2108, bus.gates[3] = 0x210C, bus.ngates = 4;
+		bus.qch = 0x3070, bus.div = 0x1830, bus.mux = 0x02A0;
+		bus.pins_pa = GPIO_PERIC1_PA_S10 + BANK_GPH0_S10;
+		bus.pins_mask = 0xffffu, bus.pins_want = 0x2222u;
+		bus.pud_mask = 0xffffu, bus.pud_want = 0;  /* gph0-0..3: no pull (the S10's tree) */
+		BANK_MCU = 0xE0, PIN_MCU_RESP = 2, PIN_MCU_REQ = 1;
+		GPIO_ALIVE_PA = 0x15850000u, BANK_GPA0 = 0x00, BANK_GPA1 = 0x20, BANK_GPA4 = 0x80;
+		MAG_POSITION = 7;
+	} else if (!PE_parse_boot_argn("shub", &n, sizeof(n)) || n == 0) {
 		return;
-	}
-	if (pe_arm_get_soc_base_phys() != 0x10000000) {
+	} else if (pe_arm_get_soc_base_phys() != 0x10000000) {
 		return;                 /* the Exynos 9810's only */
 	}
 	if (n > 6) {
@@ -1750,7 +1867,7 @@ hakios_ssp_init(void)
 	}
 	PE_parse_boot_argn("shub_keep", &keep, sizeof(keep));
 	PE_parse_boot_argn("shub_log", &log_frames, sizeof(log_frames));
-	PE_parse_boot_argn("shub_div", &div_ratio, sizeof(div_ratio));
+	div_given = PE_parse_boot_argn("shub_div", &div_ratio, sizeof(div_ratio));
 	PE_parse_boot_argn("shub_chub_on", &chub_on_ok, sizeof(chub_on_ok));
 	PE_parse_boot_argn("shub_sensors", &want_sensors, sizeof(want_sensors));
 	PE_parse_boot_argn("shub_ms", &period_ms, sizeof(period_ms));

@@ -30,6 +30,7 @@ storage  bsd/dev/hakios.virtio_blk.c
 gpu      bsd/dev/hakios.adreno.c
 gpu      bsd/dev/hakios.exynos_dpu.c
 gpu      bsd/dev/hakios.s6e3ha8.c
+gpu      bsd/dev/hakios.s6e3ha9.c
 gpu      bsd/dev/hakios.s6e3ha8_gamma.h
 gpu      iokit/Kernel/hakios.backlight.cpp
 gpu      iokit/Kernel/hakios.gpu.cpp
@@ -44,6 +45,7 @@ camera   bsd/dev/hakios.s2mpb02_torch.c
 camera   bsd/dev/hakios.exynos_camera.c
 
 haptic   bsd/dev/hakios.haptic.c
+haptic   bsd/dev/hakios.exynos9820_haptic.c
 
 audio    bsd/dev/hakios.adsp.c
 audio    bsd/dev/hakios.audio.c
@@ -53,6 +55,7 @@ audio    bsd/dev/hakios.mic.c
 audio    bsd/dev/hakios.virtio_sound.c
 audio    bsd/dev/hakios.guard.c
 audio    bsd/dev/hakios.exynos_abox.c
+audio    bsd/dev/hakios.exynos9820_audio.c
 audio    bsd/dev/hakios.max98512.c
 audio    bsd/dev/hakios.cs47l93.c
 
@@ -79,6 +82,7 @@ modem    bsd/dev/hakios.cell.c
 modem    bsd/dev/hakios.qmi.c
 modem    bsd/dev/hakios.nas.c
 modem    bsd/dev/hakios.ipa.c
+modem    bsd/dev/hakios.shannon.c
 
 net      bsd/dev/hakios.net.c
 net      bsd/dev/hakios.virtio_net.c

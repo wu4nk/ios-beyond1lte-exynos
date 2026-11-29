@@ -59,3 +59,10 @@ driver CS47L93
 	help    the Galaxy S9's audio codec, a Cirrus CS47L93 on PERIC0's SPI (cs47l93=N of 6 steps: 1 a look, 2 powered and
 	help    its ID read, 3 the jack, 4 its clocks, 5 the main microphone, 6 AIF1 to ABOX's UAIF0, recorded by "abox rec");
 	help    the headphones (OUT2, the jack watched) only with cs47l93_hp=1
+
+driver EXYNOS9820_AUDIO
+	file    bsd/dev/hakios.exynos9820_audio.c
+	requires GUARD
+	help    the Galaxy S10's speakers (Exynos 9820): ABOX's RDMA0 -> UAIF1 -> its two CS35L40 amplifiers on hsi2c_38, as
+	help    exynos-woa's Windows driver plays them; /dev/hakios-audio's sink, on by itself on beyond1lte (s10_audio=0: off).
+	help    In the place of EXYNOS_ABOX (the S9's): it answers the same hakios_exynos_abox_init() and _quiesce()

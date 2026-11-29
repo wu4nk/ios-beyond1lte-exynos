@@ -6,3 +6,9 @@ driver HAPTIC
 	file    bsd/dev/hakios.haptic.c
 	help    the vibration motor: an Awinic AW86927 driving a linear resonant actuator (haptic=N), its waveforms
 	help    from fw-haptic/
+
+driver EXYNOS9820_HAPTIC
+	file    bsd/dev/hakios.exynos9820_haptic.c
+	requires EXYNOS_HSI2C BATTERY
+	help    the Galaxy S10's vibration motor (Exynos 9820): the MAX77705's haptic block on HSI2C45 from PWM channel 1, as
+	help    exynos-woa's Windows driver drives it; plays Darwin's Actuator waveform from /dev/hakios-haptic (s10_haptic=0: off).

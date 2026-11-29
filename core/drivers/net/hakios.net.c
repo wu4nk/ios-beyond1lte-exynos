@@ -755,6 +755,28 @@ hakios_net_init(void)
 #include <netinet/ip_icmp.h>
 #include <sys/kpi_socket.h>
 #include <sys/socket.h>
+#include <stdarg.h>
+
+/*
+ * printf, and the same line into the loader's log as it happens (loader_log_line(): the kernel's own log reaches the
+ * loader only when the run ends; the S10's Wi-Fi bring-up reads this file's lines from the ESP every 30 s).
+ */
+extern void loader_log_line(const char *line);
+extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
+static void wifi_tee(const char *format, ...) __printflike(1, 2);
+static void
+wifi_tee(const char *format, ...)
+{
+	char line[300];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	printf("%s", line);
+	loader_log_line(line);
+}
+#define printf wifi_tee
 
 extern void loader_log_line(const char *line);
 extern kern_return_t thread_terminate(thread_t thread);

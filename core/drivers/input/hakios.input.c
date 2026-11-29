@@ -15,6 +15,7 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
+void hakios_s6e3ha9_init(void);        /* the Galaxy S10's panel brightness (drivers/gpu/hakios.s6e3ha9.c) */
 
 #define TOUCH_QUEUE     512             /* records; a power of two */
 
@@ -81,6 +82,29 @@ extern void loader_return(void);
 extern void hakios_var_save_on_return(void);    /* drivers/storage/hakios.ufs.c: the data volume synced into the flash */
 
 static thread_call_t exit_call;
+
+/*
+ * MOVEs handed on at most every touch_move_us (8333: 120 a second, an iPhone's touch rate; 0: each as it comes). The
+ * Galaxy S10's chip gives 250 a second; with the reader a real-time thread (userland/src/inject.c input_realtime())
+ * every one of them went through backboardd's and SpringBoard's gesture handling -- four times a frame, more processor
+ * time and heat than before, and it felt worse. A MOVE inside the interval is queued (touch_coalesce keeps only the
+ * newest) and the reader woken when the interval is up (move_call); a DOWN or an UP wakes it at once, the MOVE before it
+ * still first.
+ */
+static TUNABLE(uint32_t, touch_move_us, "touch_move_us", 8333);
+static thread_call_t move_call;
+static uint64_t move_woken;                     /* when a MOVE last woke the reader (absolute time) */
+static bool move_armed;                         /* move_call set to wake it */
+
+static void
+move_due(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	lck_mtx_lock(&touch_lock);
+	move_armed = false;
+	move_woken = mach_absolute_time();
+	lck_mtx_unlock(&touch_lock);
+	wakeup(&touch_queue);
+}
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
 
 static void
@@ -137,6 +161,20 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	t->y = y > 65535 ? 65535 : y;
 	if (from_driver) {
 		count_fingers(type, finger);
+	}
+	if (type == HAKIOS_TOUCH_MOVE && touch_move_us != 0 && move_call != NULL) {
+		uint64_t interval, now = t->time;
+
+		nanoseconds_to_absolutetime((uint64_t)touch_move_us * NSEC_PER_USEC, &interval);
+		if (now - move_woken < interval) {
+			if (!move_armed) {
+				move_armed = true;
+				thread_call_enter_delayed(move_call, move_woken + interval);
+			}
+			lck_mtx_unlock(&touch_lock);
+			return;                 /* (queued; move_due() wakes the reader) */
+		}
+		move_woken = now;
 	}
 	lck_mtx_unlock(&touch_lock);
 	wakeup(&touch_queue);
@@ -237,6 +275,7 @@ hakios_input_init(void)
 		printf("hakios-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	move_call = thread_call_allocate_with_priority(move_due, NULL, THREAD_CALL_PRIORITY_HIGH);
 	hakios_cpufreq_init();
 	hakios_virtio_input_init();
 	hakios_goodix_init();
@@ -244,6 +283,7 @@ hakios_input_init(void)
 	hakios_exynos_keys_init();
 	hakios_s6sy761_init();
 	hakios_s6e3ha8_init();
+	hakios_s6e3ha9_init();
 	hakios_s2mpb02_torch_init();
 	hakios_battery_init();
 	hakios_scfb_battery_init();
@@ -269,6 +309,7 @@ hakios_input_init(void)
  * and height (0-1000) from its top left, whatever the panel. Finger 9, which the panels' drivers do not use.
  */
 #include <kern/thread.h>
+
 
 extern kern_return_t thread_terminate(thread_t thread);
 

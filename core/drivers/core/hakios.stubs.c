@@ -172,9 +172,11 @@ bool hakios_wifi_radio_address(__unused uint8_t *address) { return false; }
 bool hakios_wifi_network(__unused uint8_t *name, __unused unsigned *name_length, __unused uint8_t *passphrase,
     __unused unsigned *passphrase_length) { return false; }
 #endif
-#ifndef HAKIOS_EXYNOS_ABOX
+#if !defined(HAKIOS_EXYNOS_ABOX) && !defined(HAKIOS_EXYNOS9820_AUDIO)
 void hakios_exynos_abox_init(void) {}
 void hakios_exynos_abox_quiesce(void) {}
+#endif
+#ifndef HAKIOS_EXYNOS_ABOX
 void hakios_abox_set_amp(__unused const struct hakios_abox_amp *amp) {}   /* an amplifiers' driver built without ABOX's */
 void hakios_abox_console(__unused const char *arg) {}   /* the USB console's "abox": nothing to drive */
 bool hakios_abox_headphones(__unused bool on) { return false; }      /* the codec's headphones: no stream to route */
@@ -185,6 +187,10 @@ void hakios_cs47l93_quiesce(void) {}
 #endif
 #ifndef HAKIOS_MAX98512
 void hakios_max98512_quiesce(void) {}
+#endif
+#ifndef HAKIOS_S6E3HA9
+void hakios_s6e3ha9_init(void);
+void hakios_s6e3ha9_init(void) {}
 #endif
 #ifndef HAKIOS_S6E3HA8
 void hakios_s6e3ha8_init(void) {}
@@ -244,6 +250,8 @@ const struct hakios_usb_glue *hakios_usb_glue_exynos9810(void) { return NULL; } 
 #ifndef HAKIOS_UFS
 void hakios_ufs_init(void) {}
 void hakios_ufs_report(__unused const char *when) {}
+int hakios_ufs_second(char *line, unsigned long size);
+int hakios_ufs_second(__unused char *line, __unused unsigned long size) { return 0; }
 bool hakios_ufs_dev(__unused dev_t dev) { return false; }
 void hakios_ufs_quiesce(void) {}
 void hakios_ufs_summary(const char *when, int how);
@@ -294,6 +302,8 @@ int hakios_mali_second(__unused uint64_t *busy_ns, __unused uint32_t *jobs, __un
 /* a frame given to the display (MiniIOMobileFramebuffer.cpp present()), for mali_gov_frame: no Mali, no floor */
 void hakios_mali_frame(void);
 void hakios_mali_frame(void) {}
+int hakios_mali_calls_second(char *line, unsigned long size);
+int hakios_mali_calls_second(__unused char *line, __unused unsigned long size) { return 0; }
 #endif
 
 #ifndef HAKIOS_WIFI
@@ -319,10 +329,24 @@ void hakios_adsp_stop(void) {}
 void hakios_adsp_quiesce(void) {}
 #endif
 
+/*
+ * The Galaxy S10's modem (SHANNON, hakios.shannon.c) is started, stopped and quiesced where the POCO's is: a kernel
+ * has one of the two, and without the POCO's the calls for it go to the S10's (nothing, when that is left out too).
+ */
+void hakios_shannon_init(void);
+void hakios_shannon_stop(void);
+void hakios_shannon_quiesce(void);
+
+#ifndef HAKIOS_SHANNON
+void hakios_shannon_init(void) {}
+void hakios_shannon_stop(void) {}
+void hakios_shannon_quiesce(void) {}
+#endif
+
 #ifndef HAKIOS_MODEM
-void hakios_mpss_init(void) {}
-void hakios_mpss_stop(void) {}
-void hakios_mpss_quiesce(void) {}
+void hakios_mpss_init(void) { hakios_shannon_init(); }
+void hakios_mpss_stop(void) { hakios_shannon_stop(); }
+void hakios_mpss_quiesce(void) { hakios_shannon_quiesce(); }
 #endif
 
 #ifndef HAKIOS_VIRTIO_NET
@@ -349,7 +373,7 @@ void hakios_mic_dsp_down(void) {}
 void hakios_mic_quiesce(void) {}
 #endif
 
-#ifndef HAKIOS_HAPTIC
+#if !defined(HAKIOS_HAPTIC) && !defined(HAKIOS_EXYNOS9820_HAPTIC)
 void hakios_haptic_init(void) {}
 void hakios_haptic_quiesce(void) {}
 void hakios_haptic_pretend(__unused uint32_t peak) {}
