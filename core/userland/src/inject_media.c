@@ -125,6 +125,10 @@ shared_vendor(id self, SEL selector)
 		pthread_mutex_unlock(&lock);
 		return camera_vendor;
 	}
+	if (torch < 0 && (torch = open("/dev/hakios-torch", O_WRONLY)) >= 0) {
+		/* (the kernel's driver made it after mediaserverd started: the S10's comes once its I2C has answered) */
+		say("hakios: mediaserverd: the kernel has a flashlight now (/dev/hakios-torch)\n");
+	}
 	for (size_t i = 0; torch >= 0 && i < sizeof(flashlight_code) / sizeof(flashlight_code[0]); i++) {
 		if (caller >= flashlight_code[i].from && caller < flashlight_code[i].to) {
 			if (ours == NULL) {

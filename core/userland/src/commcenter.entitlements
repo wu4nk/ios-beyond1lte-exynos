@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- CallKit names a call source by this: callservicesd's telephony call source is "com.apple.coretelephony" (CommCenter's) -->
+	<key>application-identifier</key>
+	<string>com.apple.coretelephony</string>
+	<key>com.apple.callkit</key>
+	<array>
+		<string>private-provider-api</string>
+		<string>private-controller-api</string>
+	</array>
+	<!-- b1v187: mobile data: pdp_ip0's service told to configd (State:/Network/Service/.../IPv4, DNS), as CommCenter does -->
+	<key>com.apple.SystemConfiguration.SCDynamicStore-write-access</key>
+	<true/>
+</dict>
+</plist>

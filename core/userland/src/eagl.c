@@ -131,6 +131,8 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_DRAW_FRAMEBUFFER_BINDING     0x8ca6
 #define GL_COLOR_BUFFER_BIT             0x4000
 #define GL_NEAREST                      0x2600
+#define GL_LINEAR                       0x2601
+#define GL_NO_ERROR                     0
 #define GL_LINES                        0x0001
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8cd0
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8cd1
@@ -920,25 +922,49 @@ surface_mirrored(struct eagl *e, struct image *image)
 }
 
 /*
+ * The format a texture made of a surface's own memory is to have (hakios_gl_surface_texture_as): the one the program
+ * gave for its pixels, as a copy would have it; -1: none such (it is copied). Besides blue-first pixels, the one- and
+ * two-byte ones: every label's glyphs ('A008', alpha) and symbol ('LA08') -- hundreds of small surfaces that were
+ * copied into textures and added up every few frames (surface_changed()) to notice a change.
+ */
+static int
+surface_format_code(const struct image *image)
+{
+	if (image->type != GL_UNSIGNED_BYTE) {
+		return -1;
+	}
+	switch (image->format) {
+	case GL_BGRA: return 0;
+	case 0x1906 /* GL_ALPHA */: return 1;
+	case 0x1909 /* GL_LUMINANCE */: return 2;
+	case 0x190A /* GL_LUMINANCE_ALPHA */: return 3;
+	case 0x1903 /* GL_RED */: return image->target ? -1 : 4;
+	case 0x8227 /* GL_RG */: return image->target ? -1 : 5;
+	default: return -1;
+	}
+}
+
+/*
  * Make a texture, which is bound, of its IOSurface's own memory, if that is what is asked for
- * (the whole of a surface of blue-first pixels, the same way up) and the library can do it.
+ * (the whole of a surface, in a format surface_format_code() knows, the same way up) and the library can do it.
  */
 static bool
 surface_shared(struct eagl *e, struct image *image)
 {
 	IOSurfaceRef surface = image->surface;
+	int code = surface_format_code(image);
 
-	if (!share_surfaces || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
+	if (!share_surfaces || image->invert || image->alpha_first || code < 0 || (code != 0 && image->target) ||
 	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
 	    (size_t)image->height != IOSurfaceGetHeight(surface) ||
-	    !hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
+	    !hakios_gl_surface_texture_as(e->gl, IOSurfaceGetID(surface), (unsigned)code)) {
 		/* why a surface is copied rather than its memory used: the first ones of a run, for the copies to be made fewer */
 		if (e->refused < 40) {
 			say("hakios-gl: surface %u ('%.4s' %zu x %zu) copied, not shared: %s%s%s%s%s%s\n", IOSurfaceGetID(surface),
 			    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) }, IOSurfaceGetWidth(surface),
 			    IOSurfaceGetHeight(surface), !share_surfaces ? "sharing off; " : "", image->invert ? "turned over; " : "",
 			    image->alpha_first ? "alpha first; " : "",
-			    image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ? "not BGRA bytes; " : "",
+			    surface_format_code(image) < 0 ? "a format not shared; " : "",
 			    image->plane != 0 ? "a plane; " : "",
 			    (size_t)image->width != IOSurfaceGetWidth(surface) || (size_t)image->height != IOSurfaceGetHeight(surface) ?
 			    "a part of it; " : "(the library refused)");
@@ -968,6 +994,7 @@ surface_shared(struct eagl *e, struct image *image)
 #define STILL_LOOKS     120
 #define STILL_EVERY     8
 static int still_seldom = 1;                    /* boot-arg glstill=0: every surface looked at every frame (for comparing) */
+static bool panel_wanted;                       /* gpu_panel=1: the GPU draws each shown frame into the panel (panel_draw()) */
 static int surface_hash_mode;                  /* glhash=1: full XXH3; glhash=2: timed original; default unchanged */
 static bool
 surface_changed(struct eagl *e, struct image *image)
@@ -1379,6 +1406,105 @@ prof_by_count(const void *a, const void *b)
 	return (int)y->count - (int)x->count;
 }
 
+/*
+ * All the samples added up, not only the most frequent stacks: by the function the program counter was in (its image
+ * and symbol), and by image anywhere in the stack (inclusive: "a sample with QuartzCore in its stack"), and the kernel
+ * calls by who made them (the first frame outside libsystem_kernel and IOKit).
+ */
+#define PROF_SUM        48
+struct prof_sum {
+	char name[96];
+	unsigned count;
+};
+
+static void
+prof_add(struct prof_sum *sums, const char *name, unsigned count)
+{
+	for (unsigned i = 0; i < PROF_SUM; i++) {
+		if (sums[i].count == 0 || strcmp(sums[i].name, name) == 0) {
+			if (sums[i].count == 0) {
+				strlcpy(sums[i].name, name, sizeof(sums[i].name));
+			}
+			sums[i].count += count;
+			return;
+		}
+	}
+}
+
+static int
+prof_sum_by_count(const void *a, const void *b)
+{
+	const struct prof_sum *x = a, *y = b;
+
+	return (int)y->count - (int)x->count;
+}
+
+static const char *
+prof_image(uint64_t pc, char *symbol, size_t size)
+{
+	Dl_info where = { 0 };
+	const char *image = "?", *slash;
+
+	if (dladdr((void *)(uintptr_t)pc, &where) != 0 && where.dli_fname != NULL) {
+		image = (slash = strrchr(where.dli_fname, '/')) != NULL ? slash + 1 : where.dli_fname;
+	}
+	if (symbol != NULL) {
+		snprintf(symbol, size, "%s:%s", image, where.dli_sname != NULL ? where.dli_sname : "?");
+	}
+	return image;
+}
+
+static void
+prof_summary(unsigned taken)
+{
+	static struct prof_sum leaf[PROF_SUM], image[PROF_SUM], caller[PROF_SUM];
+	char line[1024];
+
+	memset(leaf, 0, sizeof(leaf));
+	memset(image, 0, sizeof(image));
+	memset(caller, 0, sizeof(caller));
+	for (unsigned i = 0; i < PROF_SLOTS && prof_table[i].count != 0; i++) {
+		char symbol[96], seen[PROF_DEPTH][40];
+		unsigned n = 0;
+		bool kernel = false;
+
+		prof_image(prof_table[i].stack[0], symbol, sizeof(symbol));
+		prof_add(leaf, symbol, prof_table[i].count);
+		for (unsigned d = 0; d < PROF_DEPTH && prof_table[i].stack[d] != 0; d++) {
+			const char *im = prof_image(prof_table[i].stack[d], d == 0 ? NULL : symbol, sizeof(symbol));
+			bool again = false;
+
+			if (d == 0) {
+				kernel = strcmp(im, "libsystem_kernel.dylib") == 0;
+			} else if (kernel && strcmp(im, "libsystem_kernel.dylib") != 0 && strcmp(im, "IOKit") != 0 &&
+			    strcmp(im, "libsystem_c.dylib") != 0) {
+				prof_add(caller, symbol, prof_table[i].count);
+				kernel = false;
+			}
+			for (unsigned k = 0; k < n; k++) {
+				again |= strcmp(seen[k], im) == 0;
+			}
+			if (!again && n < PROF_DEPTH) {
+				strlcpy(seen[n++], im, sizeof(seen[0]));
+				prof_add(image, im, prof_table[i].count);
+			}
+		}
+	}
+	qsort(leaf, PROF_SUM, sizeof(leaf[0]), prof_sum_by_count);
+	qsort(image, PROF_SUM, sizeof(image[0]), prof_sum_by_count);
+	qsort(caller, PROF_SUM, sizeof(caller[0]), prof_sum_by_count);
+	for (unsigned t = 0; t < 3; t++) {
+		struct prof_sum *sums = t == 0 ? image : t == 1 ? leaf : caller;
+		int at = snprintf(line, sizeof(line), "hakios-prof-sum: %s:", t == 0 ? "by image, in the stack" :
+		    t == 1 ? "by function, where it ran" : "kernel calls, by who made them");
+
+		for (unsigned i = 0; i < (t == 1 ? 24u : 14u) && sums[i].count != 0 && at < (int)sizeof(line) - 1; i++) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %s %.1f%%;", sums[i].name, 100.0 * sums[i].count / taken);
+		}
+		say("%s\n", line);
+	}
+}
+
 static void *
 prof_main(__unused void *argument)
 {
@@ -1436,6 +1562,7 @@ prof_main(__unused void *argument)
 		}
 		/* the most frequent first, each as its image and the offset in it (dladdr: not while the thread was held) */
 		qsort(prof_table, PROF_SLOTS, sizeof(prof_table[0]), prof_by_count);
+		prof_summary(taken);
 		say("hakios-prof: %u samples of the drawing thread on a processor, in %u looks:\n", taken, looks);
 		for (unsigned i = 0; i < PROF_SHOWN && prof_table[i].count != 0; i++) {
 			char line[1024];
@@ -1525,6 +1652,185 @@ frame_begin(struct eagl *e)
  * glFlush, glFinish: what was drawn must be where the display takes it from. `finished`: the
  * library has been waited for already.
  */
+/*
+ * gpu_panel=1: the panel's own framebuffer as a surface (the kernel's "HakiosPanel", patch 1516), a texture of it and a
+ * framebuffer object around that; a frame the window server shows (kern.hakios.fb_swap_sids) is scaled into it by the
+ * GPU (a linear blit, the way the display's driver stretches it), and the kernel told (kern.hakios.gpu_panel_post),
+ * which then copies nothing of that frame. Made once, in the context that draws the display (backboardd's); anything
+ * failing turns it off for good, and frames go the processor's way as before.
+ */
+static struct {
+	int state;                      /* 0 not tried, 1 ready, -1 off */
+	IOSurfaceRef surface[3];        /* the scan-out's buffers (one: the boot framebuffer; three with fb_flip) */
+	GLuint texture[3], framebuffer;
+	unsigned count;
+	struct hakios_gl *gl;
+	uint32_t width, height;
+	unsigned drawn, none_free;
+} panel;
+
+static bool
+panel_make(struct eagl *e)
+{
+	uint32_t dims[4] = { 0, 0, 0, 0 };
+	size_t size = sizeof(dims);
+	GLint bound = 0;
+
+	panel.state = -1;
+	if (sysctlbyname("kern.hakios.fb_panel", dims, &size, NULL, 0) != 0 || dims[0] == 0 || dims[3] == 0 || dims[3] > 3) {
+		say("hakios-gl: gpu_panel: the kernel offers no panel (kern.hakios.fb_panel): off\n");
+		return false;
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	for (unsigned b = 0; b < dims[3]; b++) {
+		CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		int32_t values[6] = { (int32_t)dims[0], (int32_t)dims[1], (int32_t)dims[2], 4, 'BGRA', (int32_t)b };
+		const CFStringRef keys[6] = { CFSTR("IOSurfaceWidth"), CFSTR("IOSurfaceHeight"), CFSTR("IOSurfaceBytesPerRow"),
+		    CFSTR("IOSurfaceBytesPerElement"), CFSTR("IOSurfacePixelFormat"), CFSTR("HakiosPanel") };
+		for (unsigned i = 0; i < 6; i++) {
+			CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &values[i]);
+			CFDictionarySetValue(props, keys[i], n);
+			CFRelease(n);
+		}
+		panel.surface[b] = IOSurfaceCreate(props);
+		CFRelease(props);
+		bool shared = false;
+		if (panel.surface[b] != NULL) {
+			glGenTextures(1, &panel.texture[b]);
+			glBindTexture(GL_TEXTURE_2D, panel.texture[b]);
+			shared = hakios_gl_surface_texture(e->gl, IOSurfaceGetID(panel.surface[b]));
+		}
+		if (!shared) {
+			say("hakios-gl: gpu_panel: buffer %u of the panel (%ux%u, %u bytes a row): %s: off\n", b, dims[0], dims[1],
+			    dims[2], panel.surface[b] == NULL ? "no surface" : "the GPU cannot draw into it");
+			glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+			return false;
+		}
+	}
+	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	glGenFramebuffers(1, &panel.framebuffer);
+	panel.gl = e->gl;
+	panel.width = dims[0];
+	panel.height = dims[1];
+	panel.count = dims[3];
+	panel.state = 1;
+	say("hakios-gl: gpu_panel: the panel (%ux%u) in %u buffer%s (surfaces %u%s): shown frames are scaled into %s by the "
+	    "GPU\n", dims[0], dims[1], dims[3], dims[3] == 1 ? "" : "s", IOSurfaceGetID(panel.surface[0]),
+	    dims[3] == 1 ? "" : " ...", dims[3] == 1 ? "it, while it is scanned out" : "one not shown, then flipped to");
+	return true;
+}
+
+/*
+ * A sysctl of the kernel's asked by its numbers, found once from its name: sysctlbyname() asks the kernel for the numbers
+ * on every call (two system calls, the name looked up each time), and panel_draw()'s are three a frame on the drawing
+ * thread (b1v068's glprof: __sysctl from panel_draw 2.7% of its time). -1 and errno as sysctl().
+ */
+struct sysctl_name {
+	const char *name;
+	int mib[CTL_MAXNAME];
+	size_t length;                  /* 0: not found yet */
+};
+
+static int
+sysctl_named(struct sysctl_name *n, void *old, size_t *old_size, void *new, size_t new_size)
+{
+	if (n->length == 0) {
+		size_t length = CTL_MAXNAME;
+
+		if (sysctlnametomib(n->name, n->mib, &length) != 0) {
+			return -1;
+		}
+		n->length = length;
+	}
+	return sysctl(n->mib, (u_int)n->length, old, old_size, new, new_size);
+}
+
+static struct sysctl_name sysctl_swap_sids = { "kern.hakios.fb_swap_sids" };
+static struct sysctl_name sysctl_panel_next = { "kern.hakios.fb_panel_next" };
+static struct sysctl_name sysctl_panel_post = { "kern.hakios.gpu_panel_post" };
+
+/* whether the window server shows this surface (kern.hakios.fb_swap_sids), asked at most once a frame */
+static bool
+panel_shown_surface(uint32_t sid)
+{
+	static uint32_t sids[8];
+	static uint64_t asked;
+	uint64_t now = now_us();
+
+	if (now - asked > 8000) {
+		size_t size = sizeof(sids);
+
+		asked = now;
+		if (sysctl_named(&sysctl_swap_sids, sids, &size, NULL, 0) != 0) {
+			memset(sids, 0, sizeof(sids));
+		}
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		if (sids[i] == sid && sid != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The frame in this image's surface, scaled into the panel by the GPU; the kernel told. After the frame is drawn. */
+static void
+panel_draw(struct eagl *e, struct image *image)
+{
+	uint32_t sid = IOSurfaceGetID(image->surface);
+	GLuint source = image->mirror != 0 ? image->mirror : image->texture;
+	GLint read = 0, draw = 0;
+
+	if (!panel_wanted || panel.state < 0 || image->width < 320 || image->height < 320 || !panel_shown_surface(sid)) {
+		return;
+	}
+	if (panel.state == 0 && !panel_make(e)) {
+		return;
+	}
+	if (panel.gl != e->gl) {
+		return;                 /* (another context's frame: that one made the panel's texture) */
+	}
+	/* the buffer to draw into: neither shown nor about to be (the kernel waits, at most 50 ms, until one is) */
+	int buffer = 0;
+	size_t size = sizeof(buffer);
+	if (panel.count > 1 && (sysctl_named(&sysctl_panel_next, &buffer, &size, NULL, 0) != 0 || buffer < 0 ||
+	    buffer >= (int)panel.count)) {
+		if (panel.none_free++ < 4) {
+			say("hakios-gl: gpu_panel: no buffer of the panel free (%d): the processor shows this frame\n", buffer);
+		}
+		return;
+	}
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, panel.framebuffer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, panel.texture[buffer], 0);
+	/* (the mirror holds the surface's rows as they are in memory; a shared texture drawn upside down is turned here) */
+	bool flip = image->mirror == 0 && image->invert;
+	glBlitFramebuffer(0, 0, image->width, image->height, 0, flip ? (GLint)panel.height : 0, (GLint)panel.width,
+	    flip ? 0 : (GLint)panel.height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	GLenum error = glGetError();
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	if (error != GL_NO_ERROR) {
+		say("hakios-gl: gpu_panel: the blit into the panel failed (GL error %#x): off\n", error);
+		panel.state = -1;
+		return;
+	}
+	glFlush();
+	int value = (int)(((uint32_t)buffer << 28) | (sid & 0x0fffffffu));
+	sysctl_named(&sysctl_panel_post, NULL, NULL, &value, sizeof(value));
+	if (panel.drawn++ < 3) {
+		say("hakios-gl: gpu_panel: surface %u (%dx%d, %s) scaled into the panel's buffer %d by the GPU\n", sid,
+		    image->width, image->height, image->mirror != 0 ? "its mirror" : "shared", buffer);
+	}
+}
+
 static void frame_functions(struct eagl *e);
 static void
 frame_end(struct eagl *e, bool finished)
@@ -1538,12 +1844,16 @@ frame_end(struct eagl *e, bool finished)
 	for (unsigned i = 0; i < e->image_count; i++) {
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
+			panel_draw(e, &e->images[i]);
 			in_place++;
 			/* the display's surface, shown by the host itself: no copy back (hakios_gl_present) */
 			presented += hakios_gl_present(e->gl, IOSurfaceGetID(e->images[i].surface));
 			glFlush();                              /* (also after a glFinish: the copy is new since) */
 		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].shared) {
+			if (e->images[i].mirror == 0) {
+				panel_draw(e, &e->images[i]);
+			}
 			in_place++;
 			if (e->images[i].mirror == 0) {
 				presented += hakios_gl_present(e->gl, IOSurfaceGetID(e->images[i].surface));
@@ -4698,6 +5008,7 @@ install(void)
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		latency_lines = strstr(arguments, "touch_lat=1") != NULL;
 		still_seldom = strstr(arguments, "glstill=0") == NULL;
+		panel_wanted = strstr(arguments, "gpu_panel=1") != NULL;
 		if ((argument = strstr(arguments, "glhash=")) != NULL) {
 			surface_hash_mode = (int)strtol(argument + 7, NULL, 10);
 			if (surface_hash_mode < 0 || surface_hash_mode > 2) surface_hash_mode = 0;
@@ -4767,10 +5078,16 @@ install(void)
 			if (length < sizeof(setting)) {
 				memcpy(setting, argument + 6, length);
 				setting[length] = 0;
-				if ((value = strchr(setting, '=')) != NULL) {
-					*value = 0;
-					setenv(setting, value + 1, 1);
-					say("hakios-gl: in the environment: %s=%s\n", setting, value + 1);
+				/* several, comma separated (glenv=HMC=1,HMD=1: the boot-args are short of room) */
+				for (char *one = setting, *next; one != NULL && *one != 0; one = next) {
+					if ((next = strchr(one, ',')) != NULL) {
+						*next++ = 0;
+					}
+					if ((value = strchr(one, '=')) != NULL) {
+						*value = 0;
+						setenv(one, value + 1, 1);
+						say("hakios-gl: in the environment: %s=%s\n", one, value + 1);
+					}
 				}
 			}
 		}

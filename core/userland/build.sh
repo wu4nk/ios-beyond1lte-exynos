@@ -122,6 +122,37 @@ source ../xnu-env.sh
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 DYN="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1"
+
+# The AMR and AMR-WB codecs (third_party/amr, Apache 2.0) and src/voice_amr.cpp, for the audio plug-in: each object built
+# once (again when its source is newer), their paths printed. Each codec has its own include paths (their headers share
+# names: basic_op.h and others).
+build_amr() {
+	local A=third_party/amr o s ok=0 objs=""
+	local def=('-DOSCL_UNUSED_ARG(x)=(void)(x)' -DOSCL_IMPORT_REF= -DOSCL_EXPORT_REF=)
+	local nb="-I$A/shim -I$A/amrnb_common/include -I$A/amrnb_dec/src -I$A/amrnb_enc/src"
+	local wd="-I$A/shim -I$A/amrwb_dec/include -I$A/amrwb_dec/src"
+	local we="-I$A/shim -I$A/amrwb_enc/inc -I$A/common/include"
+	local cxx="xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O2 -fno-exceptions -fno-rtti -w"
+	local cc="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O2 -w"
+	mkdir -p obj/amr
+	# (and speexdsp's echo canceller and preprocessor, b1v183: third_party/speexdsp, BSD)
+	for s in $A/amrnb_common/src/*.cpp $A/amrnb_dec/src/*.cpp $A/amrnb_enc/src/*.cpp $A/amrwb_dec/src/*.cpp \
+	    $A/amrwb_enc/src/*.c $A/common/cmnMemory.c src/voice_amr.cpp third_party/speexdsp/src/*.c; do
+		o=obj/amr/$(basename "$(dirname "$(dirname "$s")")")_$(basename "$s").o
+		[ "$s" = src/voice_amr.cpp ] && o=obj/amr/voice_amr.o
+		objs="$objs $o"
+		[ -f "$o" ] && [ "$o" -nt "$s" ] && [ "$o" -nt src/voice_amr.h ] && continue
+		case "$s" in
+		*/amrnb_*) $cxx $nb "${def[@]}" -c "$s" -o "$o" ;;
+		*/amrwb_dec/*) $cxx $wd "${def[@]}" -c "$s" -o "$o" ;;
+		*/amrwb_enc/* | */common/*) $cc $we "${def[@]}" -c "$s" -o "$o" ;;
+		*/speexdsp/*) $cc -DHAVE_CONFIG_H -Ithird_party/speexdsp/src -Ithird_party/speexdsp/include -c "$s" -o "$o" ;;
+		*) $cxx -Wall -Isrc $nb $wd -I$A/common/include "${def[@]}" -c "$s" -o "$o" ;;
+		esac >&2 || ok=1
+	done
+	[ $ok = 0 ] && echo "$objs"
+	return $ok
+}
 DARWIN=../sysimage
 CACHE=$DARWIN/20F66__iPhone10,3_6
 # sysimage/rootfs and sysimage/cryptex must be this copy's own directories of hard links, the way
@@ -182,8 +213,10 @@ SILEO_BIN="chmod cp mkdir mv rm"
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
+/redwood/lib/libhakios.location.dylib locationd
 /redwood/lib/libhakios.app.dylib Sileo
-/redwood/lib/libhakios.tweaks.dylib Preferences"}
+/redwood/lib/libhakios.tweaks.dylib Preferences
+/redwood/lib/libhakios.display.dylib SpringBoard Preferences MobileSafari MobileSMS MobileNotes MobileSlideShow MobileCal Camera MobileMail Sileo"}
 [ -n "$BT" ] && INJECT="$INJECT
 /redwood/lib/libhakios.bluetool.dylib BlueTool"
 mkdir -p obj
@@ -271,6 +304,13 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -o obj/rwtouch src/rwtouch.c
 		# the kernel's thermal pressure passed on to iOS (src/thermald.c)
 		$DYN -o obj/thermald src/thermald.c
+		# CoreTelephony's server in place of CommCenter, from the kernel's modem (src/commcenter.m; CCD=1)
+		$DYN -fobjc-arc -framework Foundation -framework CallKit -framework SystemConfiguration -o obj/hakios-ccd src/commcenter.m
+		# (signed for CallKit: callservicesd takes a call source's name from application-identifier, and the telephony
+		# one must be com.apple.coretelephony, CommCenter's; src/commcenter.entitlements)
+		CCD_LDID=${LDID:-$(command -v ldid || echo "${THEOS:-$HOME/theos}/toolchain/linux/iphone/bin/ldid")}
+		"$CCD_LDID" -Ssrc/commcenter.entitlements obj/hakios-ccd ||
+			echo "build.sh: hakios-ccd not signed ($CCD_LDID): no calls through CallKit"
 		$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o obj/sound_test src/sound_test.c
 		$DYN -framework CoreFoundation -lMobileGestalt -o obj/mg_test src/mg_test.c
 		$DYN -framework CoreFoundation -framework AVFoundation -lobjc -o obj/torch_test src/torch_test.c
@@ -285,6 +325,16 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -framework IOKit -o obj/mali_test src/mali_test.c
 		# which processes take the processors, every few seconds (src/cputop.c; rc.jobs.cputop)
 		$DYN -o obj/cputop src/cputop.c
+		# the home screen's widget extensions as Darwin background processes (src/widget_bg.c; rc.jobs.s10)
+		$DYN -o obj/widget_bg src/widget_bg.c
+		# /private/var kept from filling up: the oldest unified-log files and caches removed under 150 MB free (src/var_janitor.c; rc.jobs.s10)
+		$DYN -o obj/var_janitor src/var_janitor.c -framework CoreFoundation
+		# where SpringBoard's and backboardd's main threads are stuck when the screen stops answering (src/hangwatch.c; rc.jobs.s10)
+		$DYN -o obj/hangwatch src/hangwatch.c &&
+			{ ${LDID:-ldid} -Ssrc/hangwatch.entitlements obj/hangwatch 2>/dev/null ||
+			  echo "build.sh: no ldid: hangwatch is unsigned and gets no task ports"; }
+		# the kernel's log kept on /private/var every 10 s, read from TWRP after any reset (src/klogd.c; install-twrp.sh klog)
+		$DYN -o obj/klogd src/klogd.c
 		# the wallpaper's second chance on a phone too slow for launchd's 5 s check-in (src/poster_retry.c; rc.jobs)
 		$DYN -o obj/poster_retry src/poster_retry.c
 		$DYN -framework CoreFoundation -framework IOSurface -o obj/cow_test src/cow_test.c
@@ -387,11 +437,18 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# ... and inside BlueTool, so that it runs the Galaxy S9's Bluetooth scripts (BT=1, src/inject_bluetool.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetool.dylib -framework CoreFoundation -lMobileGestalt \
 			-o obj/libhakios.bluetool.dylib src/inject_bluetool.c
+		# ... and inside locationd, so that its compass is the sensor hub's (src/inject_location.c)
+		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.location.dylib \
+			-o obj/libhakios.location.dylib src/inject_location.c
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
 		# the output device of the audio server: a plug-in for CoreAudio's HAL
-		$DYN -bundle -framework CoreFoundation -o obj/HakiosAudio src/audio_plugin.c
+		# ... with a VoLTE call's voice codecs (b1v181): Android's AMR and AMR-WB (third_party/amr), built once into obj/amr
+		amr_objs=$(build_amr) || exit 1
+		$DYN -bundle -framework CoreFoundation -Ithird_party/speexdsp/include -o obj/HakiosAudio src/audio_plugin.c src/voice_call.c $amr_objs
+		# its test without the audio server, for the kernel's self-test calls (b1v181, src/voice_test.c)
+		$DYN -Ithird_party/speexdsp/include -o obj/voice_test src/voice_test.c src/voice_call.c $amr_objs
 		# the plug-in Metal loads when the kernel names it (boot-arg metal=1): a device, its buffers and the libraries it reads
 		# (src/HakiosMetal.m, src/hakios_metallib.c; tools/metal-plugin-test.sh tries the same objects on a Mac)
 		# With hakios-metal (github.com/oosexgang/hakios-metal, `make darwin` in it, beside this tree or at HAKIOS_METAL=): buffers in
@@ -487,7 +544,12 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/cpu_test ] && cp obj/cpu_test root/bin/        # (a prebuilt/ from before this program has none)
 	[ -f obj/mali_test ] && cp obj/mali_test root/bin/      # (likewise)
 	[ -f obj/thermald ] && cp obj/thermald root/bin/
+	[ -f obj/hakios-ccd ] && cp obj/hakios-ccd root/bin/
 	[ -f obj/cputop ] && cp obj/cputop root/bin/
+	[ -f obj/widget_bg ] && cp obj/widget_bg root/bin/
+	[ -f obj/var_janitor ] && cp obj/var_janitor root/bin/
+	[ -f obj/hangwatch ] && cp obj/hangwatch root/bin/
+	[ -f obj/klogd ] && cp obj/klogd root/bin/
 	[ -f obj/poster_retry ] && cp obj/poster_retry root/bin/
 	[ -f obj/cow_test ] && cp obj/cow_test root/bin/
 	[ -f obj/cg_test ] && cp obj/cg_test root/bin/
@@ -513,6 +575,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/camera_test ] && cp obj/camera_test root/bin/
 	[ -f obj/camera_avtest ] && cp obj/camera_avtest root/bin/
 	[ -f obj/record_test ] && cp obj/record_test root/bin/
+	[ -f obj/voice_test ] && cp obj/voice_test root/bin/
 	# The same binary as the application below, under /redwood/bin, for its --layer mode:
 	# a CAMetalLayer with no window and no UIKit, driven once. That mode cannot say whether
 	# a frame reaches the panel, and it answers the two questions that come before it -- does
@@ -571,7 +634,8 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	mkdir -p root/lib
 	cp obj/libhakios.dylib obj/libhakios.sb.dylib root/lib/
 	[ -f obj/libhakios.display.dylib ] && cp obj/libhakios.display.dylib root/lib/
-	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
+	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/
+	[ -f obj/libhakios.location.dylib ] && cp obj/libhakios.location.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	if [ -n "$BT" ]; then
@@ -673,6 +737,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	# and not by what select-system.py extracted here (--root-volume; seven jobs turn on the difference,
 	# fairplayd among them).
 	cp com.hakios.demo.plist com.hakios.wifi.plist com.hakios.thermald.plist root/LaunchDaemons/
+	# CCD=1: CoreTelephony's server in place of CommCenter (src/commcenter.m: the Galaxy S10's modem)
+	rm -f root/LaunchDaemons/com.hakios.ccd.plist
+	[ -n "$CCD" ] && cp com.hakios.ccd.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
 	[ -n "$DARWIN_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
@@ -709,7 +776,9 @@ done
 # Samsung names let the kernel choose the module's NVRAM from its OTP instead
 # of requiring a guessed generic brcmfmac*.txt. Also usable with a RAM root and
 # wifi_vendor=0, without mounting or reading VENDOR at run time.
-for f in ../fw-wifi/bcmdhd_sta.bin_b[02] ../fw-wifi/bcmdhd_clm.blob ../fw-wifi/nvram.txt_*; do
+# (nexmon.bin: the Galaxy S10's own 18.41.117 with nexmon's monitor mode and injection, for AirDrop
+# (docs/airdrop-research.md); used only with boot-arg wifi_fw=nexmon.bin)
+for f in ../fw-wifi/bcmdhd_sta.bin_b[02] ../fw-wifi/nexmon.bin ../fw-wifi/bcmdhd_clm.blob ../fw-wifi/nvram.txt_*; do
 	[ -f "$f" ] || continue
 	mkdir -p root/fw
 	install -m 0644 "$f" root/fw/
@@ -732,6 +801,13 @@ for f in ../fw-bt/*.hcd; do
 	mkdir -p root/fw
 	install -m 0644 "$f" root/fw/
 done
+# ... and the Galaxy S10's sensor hub patch (drivers/input/hakios.ssp.c, on by default on beyond1lte): bcm_sensorhub_a1,
+# the hex <Blob=> of r_os/bbd_patch_file_beyond.h in Samsung's S10 kernel (drivers/sensorhub/brcm/bbdpl; the one its
+# ssp_dev.c get_patch_version() picks for hw_rev 26) as bytes, in ../fw-shub (not in the repository)
+if [ -f ../fw-shub/bcm_sensorhub_a1.bin ]; then
+	mkdir -p root/fw
+	install -m 0644 ../fw-shub/bcm_sensorhub_a1.bin root/fw/
+fi
 # ... and the vibration motor's waveforms, the phone's /vendor/firmware/aw8697_haptic.bin, from ../fw-haptic
 # (drivers/haptic/hakios.haptic.c, haptic=3; 3.6 KB, the vendor's and not in the repository either)
 if [ -f ../fw-haptic/aw8697_haptic.bin ]; then
@@ -804,6 +880,9 @@ done
 [ -d root/lib/HakiosAudio.driver ] && ln -s /redwood/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)
+# nothing in the image writable by group or others, whatever the checkout's modes and the umask: launchd refuses a
+# LaunchDaemons plist that is ("Path had bad ownership/permissions", error 122: no job started, seen on the S10)
+chmod -R go-w root
 python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
 [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root.apfs redwood=root
 

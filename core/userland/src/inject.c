@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -1075,6 +1076,18 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 	    HID_USAGE_VOLUME_DOWN : 0;
 	IOHIDEventRef event;
 
+	/*
+	 * The ring/silent switch (the S10's Bixby key, hakios.exynos_keys.c): the iPhone's is no key of the consumer page, and
+	 * SpringBoard keeps the ringer's state itself. A press is a Darwin notification our code in SpringBoard answers
+	 * (inject_sb.c, ringer_toggle()): silent mode turned over and its banner shown.
+	 */
+	if (t->finger == HAKIOS_BUTTON_RINGER) {
+		if (t->type == HAKIOS_BUTTON_DOWN) {
+			notify_post("com.hakios.ringer.toggle");
+			say("hakios: input: the ring/silent key: com.hakios.ringer.toggle posted\n");
+		}
+		return;
+	}
 	if (usage == 0) {
 		return;
 	}
@@ -1120,8 +1133,8 @@ micros(uint64_t absolute)
  * Rotation is not among them: in 16.5 backboardd takes the device's orientation from CoreMotion's
  * CMDeviceOrientationManager, which on this model (iPhone10,3) asks Apple's motion coprocessor for it, a device no
  * virtual service stands in for. So the manager's three methods are replaced here (as brightness_fixes() does for
- * BLControl), and the orientation is worked out from the accelerometer: the axis gravity is on (more than 0.75 g of
- * the filtered sample), held for 300 ms. backboardd says "Updating device orientation from CoreMotion to: ..." when it
+ * BLControl), and the orientation is worked out from the accelerometer: the axis gravity is on (more than 0.65 g of
+ * the filtered sample), held for 150 ms. backboardd says "Updating device orientation from CoreMotion to: ..." when it
  * takes one.
  */
 #include <Block.h>
@@ -1330,7 +1343,8 @@ orientation_fixes(void)
 	    "accelerometer of /dev/hakios-sensors\n", replaced);
 }
 
-/* the orientation from a sample (g, iOS's axes), filtered; a change is said after it held for 300 ms */
+/* the orientation from a sample (g, iOS's axes), filtered; a change is said after it held for 150 ms (it was 300 with a
+ * slower filter and 0.75 g: a turn took about half a second to be seen) */
 static void
 orientation_from(double x, double y, double z, uint64_t now_us)
 {
@@ -1345,15 +1359,15 @@ orientation_from(double x, double y, double z, uint64_t now_us)
 		fx = x, fy = y, fz = z;
 		primed = true;
 	}
-	fx += 0.2 * (x - fx);
-	fy += 0.2 * (y - fy);
-	fz += 0.2 * (z - fz);
+	fx += 0.35 * (x - fx);
+	fy += 0.35 * (y - fy);
+	fz += 0.35 * (z - fz);
 	ax = fx < 0 ? -fx : fx;
 	ay = fy < 0 ? -fy : fy;
 	az = fz < 0 ? -fz : fz;
-	if (ay >= ax && ay >= az && ay > 0.75) {
+	if (ay >= ax && ay >= az && ay > 0.65) {
 		o = fy < 0 ? 1 : 2;
-	} else if (ax >= ay && ax >= az && ax > 0.75) {
+	} else if (ax >= ay && ax >= az && ax > 0.65) {
 		o = fx < 0 ? 3 : 4;
 	} else if (az > 0.75) {
 		o = fz < 0 ? 5 : 6;
@@ -1366,7 +1380,7 @@ orientation_from(double x, double y, double z, uint64_t now_us)
 		since_us = now_us;
 		return;
 	}
-	if (o != orientation && now_us - since_us >= 300000) {
+	if (o != orientation && now_us - since_us >= 150000) {
 		orientation_changed(o);
 	}
 }
@@ -1492,6 +1506,32 @@ sensors_start(void)
 	}
 }
 
+/*
+ * This thread a time-constraint (real-time) one, as the HID event system's own are on an iPhone: it reads a sample,
+ * turns it into an event and hands it on, a fraction of a millisecond, every few milliseconds while a finger is down.
+ * At the default priority (31) it waited behind backboardd's own rendering (9 to 15 ms a frame, at a higher priority,
+ * on the Galaxy S10) -- a finger's lift, too, reached the system a frame or more late, more when apps were being opened
+ * and closed: "it does not let go at once when the finger leaves the screen".
+ */
+static void
+input_realtime(void)
+{
+	thread_time_constraint_policy_data_t policy;
+	mach_timebase_info_data_t base;
+	kern_return_t kr;
+
+	mach_timebase_info(&base);
+	/* (in absolute time units: 4 ms a period, the chip's; at most 0.5 ms of work in 2 ms) */
+	policy.period = (uint32_t)(4000000ull * base.denom / base.numer);
+	policy.computation = (uint32_t)(500000ull * base.denom / base.numer);
+	policy.constraint = (uint32_t)(2000000ull * base.denom / base.numer);
+	policy.preemptible = 1;
+	kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&policy,
+	    THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+	say("hakios: input: the touch thread %s\n", kr == KERN_SUCCESS ? "is real-time (time constraint)" :
+	    "stays at its priority (time constraint refused)");
+}
+
 static void *
 input_thread(__unused void *arg)
 {
@@ -1504,6 +1544,7 @@ input_thread(__unused void *arg)
 	int device;
 
 	pthread_setname_np("redwood input");
+	input_realtime();
 	{
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;

@@ -881,6 +881,9 @@ mount_data_volume(void)
 	} args;
 
 	if (name == NULL || strlen(name) + 6 > sizeof(dev)) {
+		/* b1v185: say so -- b1v183-185 lost var_hfs off the end of too long boot-args and nobody knew */
+		printf("  NO var_hfs= IN THE BOOT-ARGS (cut off by XNU's 607 characters?): /private/var in memory, NOTHING OF "
+		    "THIS RUN IS KEPT\n");
 		return 0;
 	}
 	strcpy(dev, "/dev/");
@@ -1000,6 +1003,55 @@ mount_writable(void)
 		}
 		ok = 1;
 		check(ok, "mount the data volume on /private/var");
+		/*
+		 * /private/var/tmp (and /tmp, its symlink) in memory: SpringBoard keeps its icon caches there (iconImages,
+		 * gridImages_3x3, addWidgetSheetIconImageCache, ... 3 to 16 MB each), removes them while it has them open and
+		 * mapped, and makes them again at each start: on the 640 MiB volume of the Galaxy S10 they held 135 MB that
+		 * no file had, and the volume filled in one run (CoreData "disk is full", SpringBoard exit(1)). What is in
+		 * tmp is each boot's own anyway.
+		 */
+		if (mount("ramfs", "/private/var/tmp", 0, NULL) == 0) {
+			chmod("/private/var/tmp", 01777);
+			printf("  /private/var/tmp: a memory filesystem (each boot's own; not on the data volume)\n");
+		} else {
+			printf("  /private/var/tmp: no memory filesystem (%s): on the data volume\n", strerror(errno));
+		}
+		/*
+		 * MobileGestalt's answers are kept in a cache on the data volume, made again only when iOS's build changes --
+		 * which here it never does. So what the loader's device tree says that is new (the Galaxy S10's flash,
+		 * camera-flash, b1v089: without it Control Center has no flashlight) would never be seen. The cache is
+		 * removed whenever the kernel is another one (kern.version, which names the build), before launchd starts;
+		 * MobileGestaltHelper makes it again.
+		 */
+		{
+			static const char stamp_path[] = "/private/var/db/hakios-gestalt.stamp";
+			static const char cache[] = "/private/var/containers/Shared/SystemGroup/"
+			    "systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
+			char version[256] = "", stamp[256] = "";
+			size_t len = sizeof(version) - 1;
+			int fd;
+
+			if (sysctlbyname("kern.version", version, &len, NULL, 0) == 0) {
+				fd = open(stamp_path, O_RDONLY, 0);
+				if (fd >= 0) {
+					ssize_t n = read(fd, stamp, sizeof(stamp) - 1);
+
+					stamp[n > 0 ? n : 0] = 0;
+					close(fd);
+				}
+				if (strcmp(stamp, version) != 0) {
+					int gone = unlink(cache) == 0;
+
+					fd = open(stamp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+					if (fd >= 0) {
+						(void)write(fd, version, strlen(version));
+						close(fd);
+					}
+					printf("  MobileGestalt's cache: %s (another kernel than the last boot's)\n",
+					    gone ? "removed, made again from this device tree" : "not there");
+				}
+			}
+		}
 	} else {
 		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
 		if (!ok) {

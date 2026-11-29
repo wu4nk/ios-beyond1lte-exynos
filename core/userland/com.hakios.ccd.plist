@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.ccd</string>
+	<!-- CoreTelephony's server in place of CommCenter: the SIMs, the network, the signal and the IMEI
+	     from the kernel's modem (src/commcenter.m); only where CCD=1 (devices/beyond1lte/build-s10.sh) -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/hakios-ccd</string>
+	</array>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.commcenter.coretelephony.xpc</key>
+		<true/>
+		<key>com.apple.commcenter.xpc</key>
+		<true/>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

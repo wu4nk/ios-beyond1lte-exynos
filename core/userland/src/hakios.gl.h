@@ -19,6 +19,8 @@ const char *hakios_gl_library(void);                           /* for the log */
  * done; the texture is to be filled and read back with OpenGL ES calls.
  */
 int hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface);
+/* the same, the texture to be of `format` (0 BGRA, 1 alpha, 2 luminance, 3 luminance-alpha, 4 red, 5 red-green; bytes) */
+int hakios_gl_surface_texture_as(struct hakios_gl *gl, uint32_t surface, unsigned format);
 /*
  * The frame just drawn into the surface's texture (hakios_gl_surface_texture) is shown by the host
  * itself, in a window of its own: 1 when it is (nothing to copy back for the display), 0 when the

@@ -73,6 +73,7 @@
 #include <unistd.h>
 
 #include "hakios.audio.h"
+#include "voice_call.h"
 
 /* ---- the AudioServerPlugIn interface (macOS: CoreAudio/AudioServerPlugIn.h, AudioHardwareBase.h) ---- */
 
@@ -189,6 +190,18 @@ enum {
 	kAudioLevelControlPropertyScalarValue = 'lcsv', kAudioLevelControlPropertyDecibelValue = 'lcdv',
 	kAudioLevelControlPropertyDecibelRange = 'lcdr', kAudioLevelControlPropertyConvertScalarToDecibels = 'lcsd',
 	kAudioLevelControlPropertyConvertDecibelsToScalar = 'lcds',
+	kAudioBooleanControlClassID = 'togl', kAudioMuteControlClassID = 'mute', kAudioBooleanControlPropertyValue = 'bcvl',
+	kAudioJackControlClassID = 'jack',
+	kAudioObjectPropertyCustomPropertyInfoList = 'cust', kAudioServerPlugInCustomPropertyDataTypeCFPropertyList = 'plst',
+	/*
+	 * b1v189: VirtualAudio's 'head' (global scope) on the device whose jack has something in it: a dictionary that
+	 * describes the headset ("earpiece design" 1-8 are Apple's own); asked of a device as soon as its jack is connected
+	 * (HALJackStateHandler), and without it the jack's "descriptor" is 0: "Unknown HALJackStateHandler::JackDescriptor"
+	 * (run v189u) and no headphones. An empty one gives 'jdhp', plain wired headphones. The HAL passes a selector of
+	 * its own to the plug-in only when the device lists it in 'cust'.
+	 */
+	SELECTOR_HEADSET = 'head',
+	kAudioDevicePropertyMute = 'mute',
 };
 
 /* ---- the devices ---------------------------------------------------------------------------------- */
@@ -205,7 +218,27 @@ enum {
 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: its microphones */
-	OBJECT_LAST = OBJECT_CODEC_SOURCE
+	OBJECT_BASEBAND, OBJECT_BASEBAND_OUTPUT, OBJECT_BASEBAND_INPUT,
+	OBJECT_CODEC_OUTPUT,            /* the codec's output: its channel 3 is the receiver (the earpiece) */
+	OBJECT_CODEC_MUTE,              /* the mute control on that channel, by which VirtualAudio makes the receiver port */
+	OBJECT_CODEC_HP_MUTE,           /* b1v164: the same on channel 1, the wired headphones' (channels 1-2 their L/R) */
+	OBJECT_HEADPHONES, OBJECT_HEADPHONES_OUTPUT,    /* the 3.5 mm jack's, while something is in it (b1v160) */
+	/*
+	 * b1v189: the codec output's jack control. The HAL answers a device's kAudioDevicePropertyJackIsConnected itself,
+	 * from a 'jack' boolean control the device owns (scope and element as asked), and never asks the plug-in (run
+	 * v189t: not one question about 'jack' came here). Without it VirtualAudio's AudioObjectHasProperty({'jack', 'outp',
+	 * 0}) was false and it made no wired headphones port: iOS kept showing the speaker with headphones in.
+	 */
+	OBJECT_CODEC_JACK,
+	/*
+	 * b1v189: the headphones channels' volume control (scope output, element 1, as their mute). The tuning gives the
+	 * wired headphones route a hardware volume of -30..+2 dB, which the HAL answers from such a control
+	 * (kAudioDevicePropertyVolumeRangeDecibels); without one VirtualAudio threw "Non-zero HW volume {-30, 2} configured
+	 * but physical device does not support HW volume" and "Route change failed: nort" (run v189v): the Wired Headphones
+	 * port was made, and dropped. The gain is put on channels 1-2 here (receiver_write()).
+	 */
+	OBJECT_CODEC_HP_VOLUME,
+	OBJECT_LAST = OBJECT_CODEC_HP_VOLUME
 };
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
@@ -226,11 +259,28 @@ static struct device devices[] = {
 	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
-	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },
+	/*
+	 * The codec's output (b1v146): VirtualAudio's codec device makes its ports from the output's mute controls
+	 * (AudioObjectHasProperty({'mute', 'outp', element}): element 3 the receiver, 4 the speaker). Without one there
+	 * was no receiver port: a call had the speaker only and nothing to switch it to. What the receiver plays goes to
+	 * the same sink as the speaker's (the S10's top amplifier is one of the two the kernel drives).
+	 */
+	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .output = OBJECT_CODEC_OUTPUT, .input = OBJECT_CODEC_INPUT,
+	  .output_channels = 4, .input_channels = 1 },
+	/*
+	 * "Baseband Voice" (S10, b1v144): the phone call's audio device, VirtualAudio's Device_Baseband_Voice (its streams
+	 * "Baseband Downlink" and "Baseband Uplink"). Without it a call's session (category PhoneCall) is "Not routable"
+	 * (-12986): no route at all, so the call screen's audio button stays grey and nothing can be picked. Its downlink is
+	 * silence and its uplink goes nowhere until the voice comes from the modem's own path (ABOX).
+	 */
+	{ .object = OBJECT_BASEBAND, .uid = CFSTR("Baseband Voice"), .output = OBJECT_BASEBAND_OUTPUT,
+	  .input = OBJECT_BASEBAND_INPUT, .output_channels = 1, .input_channels = 1 },
+	/* (b1v160-163 had a USB-transport "Headphones" device here: VirtualAudio dropped it, "who?" on 'lcID', in both) */
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
 
 #define TRANSPORT_BUILT_IN      'bltn'
+#define TRANSPORT_USB           'usb '
 /*
  * The codec's input has data sources, one for each microphone, and the virtual audio device will not
  * take a codec without them (VirtualAudio asks for kAudioDevicePropertyDataSources on its input, and
@@ -250,8 +300,21 @@ static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
+static UInt32 receiver_muted;           /* the receiver channel's mute control */
+static UInt32 hp_muted;                 /* the headphones channels' (b1v164) */
+#define HP_DB_MIN               -30.0f
+#define HP_DB_MAX               2.0f
+static Float32 hp_db = -12.0f;          /* their volume (b1v189), in dB; and as a factor (receiver_write()) */
+static Float32 hp_gain = 0.2512f;
 static Boolean route_known;             /* the kernel answers HAKIOS_AUDIO_GET_ROUTE: the speaker has a jack */
 static struct hakios_audio_route route; /* what it answered last */
+
+/* every device is there always but the headphones', there while the kernel says something is in the jack */
+static Boolean
+present(const struct device *d)
+{
+	return d->object != OBJECT_HEADPHONES || (route_known && route.jack != 0);
+}
 
 static void
 say(const char *format, ...)
@@ -368,8 +431,9 @@ route_watch(__unused void *unused)
 			continue;
 		}
 		pthread_mutex_lock(&lock);
-		changed = now.generation != route.generation;
+		changed = now.generation != route.generation || !route_known;
 		route = now;
+		route_known = true;     /* (b1v160: the kernel may learn of the jack after the HAL has started) */
 		pthread_mutex_unlock(&lock);
 		if (changed) {
 			const AudioObjectPropertyAddress jack[2] = {
@@ -380,7 +444,17 @@ route_watch(__unused void *unused)
 			say("hakios: audio: the jack: %s; the kernel sends the sound to the %s\n", now.jack ? "plugged in" : "empty",
 			    now.headphones ? "headphones" : "speakers");
 			if (host != NULL) {
-				host->PropertiesChanged(host, OBJECT_SPEAKER, 2, jack);
+				const AudioObjectPropertyAddress list[2] = {
+					{ kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0 },
+					{ kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0 },
+				};
+
+				const AudioObjectPropertyAddress value = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+				OSStatus a = host->PropertiesChanged(host, OBJECT_CODEC_JACK, 1, &value);
+				OSStatus b = host->PropertiesChanged(host, OBJECT_CODEC, 2, jack);
+
+				say("hakios: audio: the HAL told of the jack (its control %d, the codec %d)\n", (int)a, (int)b);
+				(void)list;
 			}
 		}
 	}
@@ -394,6 +468,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	pthread_t watcher;
 
 	host = the_host;
+	voice_init(say);
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
@@ -402,9 +477,9 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	if (sink >= 0 && ioctl(sink, HAKIOS_AUDIO_GET_ROUTE, &route) == 0) {
 		route_known = true;
 		say("hakios: audio: the speaker has a jack (%s)\n", route.jack ? "plugged in" : "empty");
-		if (pthread_create(&watcher, NULL, route_watch, NULL) == 0) {
-			pthread_detach(watcher);
-		}
+	}
+	if (sink >= 0 && pthread_create(&watcher, NULL, route_watch, NULL) == 0) {
+		pthread_detach(watcher);        /* (always: ENOTTY now may be an answer later) */
 	}
 	return 0;
 }
@@ -502,6 +577,96 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		}
 		return v;
 	}
+	if (object == OBJECT_CODEC_HP_VOLUME) {
+		switch (selector) {
+		case kAudioObjectPropertyBaseClass:
+			WORD(kAudioLevelControlClassID);
+			break;
+		case kAudioObjectPropertyClass:
+			WORD(kAudioVolumeControlClassID);
+			break;
+		case kAudioObjectPropertyOwner:
+			WORD(OBJECT_CODEC);
+			break;
+		case kAudioObjectPropertyOwnedObjects:
+			v.empty = true;
+			break;
+		case kAudioControlPropertyScope:
+			WORD(kAudioObjectPropertyScopeOutput);
+			break;
+		case kAudioControlPropertyElement:
+			WORD(1);
+			break;
+		case kAudioLevelControlPropertyScalarValue:
+			FLOAT((hp_db - HP_DB_MIN) / (HP_DB_MAX - HP_DB_MIN));
+			break;
+		case kAudioLevelControlPropertyDecibelValue:
+			FLOAT(hp_db);
+			break;
+		case kAudioLevelControlPropertyDecibelRange:
+			v.u.range.mMinimum = HP_DB_MIN;
+			v.u.range.mMaximum = HP_DB_MAX;
+			v.size = sizeof(AudioValueRange);
+			break;
+		case kAudioLevelControlPropertyConvertScalarToDecibels:
+		case kAudioLevelControlPropertyConvertDecibelsToScalar:
+			FLOAT(0);       /* (converts what it is given: get_property_data()) */
+			break;
+		}
+		return v;
+	}
+	if (object == OBJECT_CODEC_JACK) {
+		switch (selector) {
+		case kAudioObjectPropertyBaseClass:
+			WORD(kAudioBooleanControlClassID);
+			break;
+		case kAudioObjectPropertyClass:
+			WORD(kAudioJackControlClassID);
+			break;
+		case kAudioObjectPropertyOwner:
+			WORD(OBJECT_CODEC);
+			break;
+		case kAudioObjectPropertyOwnedObjects:
+			v.empty = true;
+			break;
+		case kAudioControlPropertyScope:
+			WORD(kAudioObjectPropertyScopeOutput);
+			break;
+		case kAudioControlPropertyElement:
+			WORD(0);
+			break;
+		case kAudioBooleanControlPropertyValue:
+			WORD(route_known && route.jack != 0);
+			break;
+		}
+		return v;
+	}
+	if (object == OBJECT_CODEC_MUTE || object == OBJECT_CODEC_HP_MUTE) {
+		switch (selector) {
+		case kAudioObjectPropertyBaseClass:
+			WORD(kAudioBooleanControlClassID);
+			break;
+		case kAudioObjectPropertyClass:
+			WORD(kAudioMuteControlClassID);
+			break;
+		case kAudioObjectPropertyOwner:
+			WORD(OBJECT_CODEC);
+			break;
+		case kAudioObjectPropertyOwnedObjects:
+			v.empty = true;
+			break;
+		case kAudioControlPropertyScope:
+			WORD(kAudioObjectPropertyScopeOutput);
+			break;
+		case kAudioControlPropertyElement:
+			WORD(object == OBJECT_CODEC_MUTE ? 3 : 1);
+			break;
+		case kAudioBooleanControlPropertyValue:
+			WORD(object == OBJECT_CODEC_MUTE ? receiver_muted : hp_muted);
+			break;
+		}
+		return v;
+	}
 	if (object == OBJECT_CODEC_SOURCE) {
 		switch (selector) {
 		case kAudioObjectPropertyBaseClass:
@@ -558,7 +723,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioObjectPropertyOwnedObjects:
 		case kAudioPlugInPropertyDeviceList:
 			for (unsigned i = 0; i < DEVICES; i++) {
-				LIST(devices[i].object);
+				if (present(&devices[i])) {
+					LIST(devices[i].object);
+				}
 			}
 			break;
 		case kAudioPlugInPropertyBoxList:
@@ -570,8 +737,8 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioPlugInPropertyTranslateUIDToDevice:
 			WORD(0);
 			for (unsigned i = 0; i < DEVICES; i++) {
-				if (qualifier_size == sizeof(CFStringRef) && qualifier != NULL && *(const CFStringRef *)qualifier != NULL &&
-				    CFEqual(*(const CFStringRef *)qualifier, devices[i].uid)) {
+				if (present(&devices[i]) && qualifier_size == sizeof(CFStringRef) && qualifier != NULL &&
+				    *(const CFStringRef *)qualifier != NULL && CFEqual(*(const CFStringRef *)qualifier, devices[i].uid)) {
 					WORD(devices[i].object);
 				}
 			}
@@ -591,7 +758,17 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			STRING(d->uid);
 			break;
 		case kAudioDevicePropertyTransportType:
-			WORD(TRANSPORT_BUILT_IN);
+			WORD(d->object == OBJECT_HEADPHONES ? TRANSPORT_USB : TRANSPORT_BUILT_IN);
+			break;
+		case 'lcID':
+			/*
+			 * b1v163: a USB device's location ID. Without it VirtualAudio threw "who?" (CAException 2003332927) on
+			 * 'lcID' and dropped the Headphones device ("Could not add PhysicalDevice ... UID: Headphones"): no
+			 * headphones port, so iOS kept showing the speaker
+			 */
+			if (d->object == OBJECT_HEADPHONES) {
+				WORD(0x14100000);
+			}
 			break;
 		case kAudioDevicePropertyRelatedDevices:
 			WORD(d->object);
@@ -605,14 +782,45 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioDevicePropertyDeviceIsAlive:
 			WORD(1);
 			break;
+		case kAudioObjectPropertyCustomPropertyInfoList:
+			if (d->object == OBJECT_CODEC) {
+				/* AudioServerPlugInCustomPropertyInfo: selector, data type, qualifier type (none) */
+				LIST(SELECTOR_HEADSET);
+				LIST(kAudioServerPlugInCustomPropertyDataTypeCFPropertyList);
+				LIST(0);
+			} else {
+				v.empty = true;
+			}
+			break;
+		case SELECTOR_HEADSET:
+			if (d->object == OBJECT_CODEC) {
+				static CFDictionaryRef headset;
+
+				if (headset == NULL) {
+					headset = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+					    &kCFTypeDictionaryValueCallBacks);
+				}
+				STRING((CFStringRef)headset);   /* (a CF object, retained for whoever gets it as a string is) */
+			}
+			break;
 		case kAudioDevicePropertyJackIsConnected:
-			if (d->object == OBJECT_SPEAKER && route_known && scope != kAudioObjectPropertyScopeInput) {
-				WORD(route.jack != 0);
+			if ((d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) && route_known &&
+			    scope != kAudioObjectPropertyScopeInput) {
+				WORD(route.jack != 0);  /* b1v164: the codec's too: VirtualAudio's HALJackStateHandler listens there */
 			}
 			break;
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-			WORD(d->output != 0);
+			WORD(d->output != 0 && d->object != OBJECT_BASEBAND && d->object != OBJECT_CODEC);
+			break;
+		case kAudioDevicePropertyMute:
+			/* the codec's receiver channel only (and the HAL's own view of its control) */
+			if (d->object == OBJECT_CODEC && scope == kAudioObjectPropertyScopeOutput && address->mElement == 3) {
+				WORD(receiver_muted);
+			}
+			if (d->object == OBJECT_CODEC && scope == kAudioObjectPropertyScopeOutput && address->mElement == 1) {
+				WORD(hp_muted);         /* b1v164: VirtualAudio's codec device: element 1 = the wired headphones port */
+			}
 			break;
 		case kAudioDevicePropertyDeviceIsRunning:
 			WORD(d->running != 0);
@@ -632,6 +840,12 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
 				LIST(OBJECT_CODEC_SOURCE);
 			}
+			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeInput) {
+				LIST(OBJECT_CODEC_MUTE);
+				LIST(OBJECT_CODEC_HP_MUTE);
+				LIST(OBJECT_CODEC_JACK);
+				LIST(OBJECT_CODEC_HP_VOLUME);
+			}
 			v.empty = v.size == 0;
 			break;
 		case kAudioObjectPropertyControlList:
@@ -640,6 +854,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			}
 			if (d->object == OBJECT_CODEC) {
 				LIST(OBJECT_CODEC_SOURCE);
+				LIST(OBJECT_CODEC_MUTE);
+				LIST(OBJECT_CODEC_HP_MUTE);
+				LIST(OBJECT_CODEC_JACK);
+				LIST(OBJECT_CODEC_HP_VOLUME);
 			}
 			v.empty = v.size == 0;
 			break;
@@ -728,6 +946,29 @@ unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)
 	    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)address->mElement);
 }
 
+/*
+ * b1v189: every question about the jack, the first 60 (VirtualAudio decides once, for the whole process, whether
+ * there is a wired headphones port: AudioObjectHasProperty({'jack', 'outp', 0}) on the first device it asks; run
+ * v188t made none, and the HAL never asked anything here about the jack that a device did not have).
+ */
+static unsigned jack_told;
+
+static void
+jack_asked(const char *how, AudioObjectID object, const AudioObjectPropertyAddress *address, const struct value *v,
+    pid_t client)
+{
+	UInt32 c = address->mScope;
+
+	if (address->mSelector != kAudioDevicePropertyJackIsConnected || jack_told >= 60) {
+		return;
+	}
+	jack_told++;
+	say("hakios: audio: %s 'jack' of object %u (%s), scope '%c%c%c%c', element %u, by pid %d: %s%u\n", how,
+	    (unsigned)object, device_of(object) ? CFStringGetCStringPtr(device_of(object)->uid, kCFStringEncodingUTF8) : "-",
+	    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)address->mElement,
+	    (int)client, v->size != 0 ? "has it, " : "has it not, ", v->size != 0 ? v->u.words[0] : 0);
+}
+
 static Boolean
 has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
     const AudioObjectPropertyAddress *address)
@@ -741,6 +982,7 @@ has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, _
 	if (v.size == 0 && !v.empty) {
 		unknown(object, address);
 	}
+	jack_asked("has", object, address, &v, client);
 	return v.size != 0 || v.empty;
 }
 
@@ -759,6 +1001,15 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
 	} else if (object == OBJECT_CODEC_SOURCE) {
 		*settable = address->mSelector == kAudioSelectorControlPropertyCurrentItem;
+	} else if (object == OBJECT_CODEC_MUTE || object == OBJECT_CODEC_HP_MUTE) {
+		*settable = address->mSelector == kAudioBooleanControlPropertyValue;
+	} else if (object == OBJECT_CODEC_HP_VOLUME) {
+		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
+		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
+	} else if (object == OBJECT_CODEC_JACK) {
+		*settable = false;              /* (what is in the jack is not the HAL's to say) */
+	} else if (object == d->object && address->mSelector == kAudioDevicePropertyMute) {
+		*settable = true;
 	} else if (object == OBJECT_PLUGIN) {
 		*settable = false;
 	} else if (object == d->object) {
@@ -791,6 +1042,24 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
+	if (object == OBJECT_CODEC_HP_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
+		Float32 x;
+
+		if (room < sizeof(Float32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		x = *(Float32 *)data;
+		if (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels) {
+			x = x < 0 ? 0 : x > 1 ? 1 : x;
+			*(Float32 *)data = HP_DB_MIN + x * (HP_DB_MAX - HP_DB_MIN);
+		} else {
+			x = x < HP_DB_MIN ? HP_DB_MIN : x > HP_DB_MAX ? HP_DB_MAX : x;
+			*(Float32 *)data = (x - HP_DB_MIN) / (HP_DB_MAX - HP_DB_MIN);
+		}
+		*size = sizeof(Float32);
+		return 0;
+	}
 	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
 	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
 		/* what is in the buffer, converted where it is */
@@ -805,6 +1074,7 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	pthread_mutex_lock(&lock);
 	v = property(object, address, qualifier_size, qualifier);
 	pthread_mutex_unlock(&lock);
+	jack_asked("get", object, address, &v, client);
 	if (v.size > room) {
 		/* a list may be asked for in part; anything else must fit */
 		if (address->mSelector != kAudioObjectPropertyOwnedObjects && address->mSelector != kAudioDevicePropertyStreams &&
@@ -853,6 +1123,48 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {
 			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
+		}
+		return 0;
+	}
+	if (object == OBJECT_CODEC_HP_VOLUME) {
+		AudioObjectPropertyAddress changed[2] = {
+			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 },
+			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 },
+		};
+		Float32 db;
+
+		if (size != sizeof(Float32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		db = *(const Float32 *)data;
+		if (address->mSelector == kAudioLevelControlPropertyScalarValue) {
+			db = HP_DB_MIN + (db < 0 ? 0 : db > 1 ? 1 : db) * (HP_DB_MAX - HP_DB_MIN);
+		}
+		db = db < HP_DB_MIN ? HP_DB_MIN : db > HP_DB_MAX ? HP_DB_MAX : db;
+		pthread_mutex_lock(&lock);
+		hp_db = db;
+		hp_gain = powf(10.0f, db / 20.0f);
+		pthread_mutex_unlock(&lock);
+		say("hakios: audio: the headphones' volume is %.1f dB\n", db);
+		if (host != NULL) {
+			host->PropertiesChanged(host, OBJECT_CODEC_HP_VOLUME, 2, changed);
+		}
+		return 0;
+	}
+	if (object == OBJECT_CODEC_MUTE || object == OBJECT_CODEC_HP_MUTE || address->mSelector == kAudioDevicePropertyMute) {
+		AudioObjectPropertyAddress changed = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+		bool hp = object == OBJECT_CODEC_HP_MUTE || (object != OBJECT_CODEC_MUTE && address->mElement == 1);
+
+		if (size != sizeof(UInt32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		if (hp) {
+			hp_muted = *(const UInt32 *)data != 0;
+		} else {
+			receiver_muted = *(const UInt32 *)data != 0;
+		}
+		if (host != NULL) {
+			host->PropertiesChanged(host, hp ? OBJECT_CODEC_HP_MUTE : OBJECT_CODEC_MUTE, 1, &changed);
 		}
 		return 0;
 	}
@@ -952,7 +1264,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		d->periods = 0;
 		if (d->output != 0) {
 			written = refused = 0;
-			say("hakios: audio: playing\n");
+			say("hakios: audio: playing (%s)\n", d->object == OBJECT_SPEAKER ? "the speaker" : "the actuator: haptics only");
 		}
 		if (d->object == OBJECT_CODEC) {
 			codec_open();
@@ -1057,6 +1369,55 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	}
 }
 
+/*
+ * b1v181: when the codec's output is heard (the receiver or the headphones: a call), the speaker device's silence is not
+ * written: both go to the one sink, and its frames between the call's made the voice choppy (twice the frames it plays)
+ */
+static UInt64 codec_heard_at;           /* mach_absolute_time() of the codec output's last write to the sink */
+
+static bool
+silent(const SInt16 *buffer, UInt32 samples)
+{
+	for (UInt32 i = 0; i < samples; i++) {
+		if (buffer[i] != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* The receiver: the codec output's channel 3, as both channels of the sink (b1v146) */
+static void
+receiver_write(const void *buffer, UInt32 frames)
+{
+	const SInt16 *in = buffer;
+	SInt16 out[2 * 512];
+
+	if ((receiver_muted && hp_muted) || sink < 0) {
+		return;
+	}
+	if (receiver_muted && silent(in, frames * 4) && !(route_known && route.jack != 0)) {
+		return;                 /* (b1v189: nothing to play, and the speakers in use: theirs plays) */
+	}
+	codec_heard_at = mach_absolute_time();
+	while (frames > 0) {
+		UInt32 n = frames < 512 ? frames : 512;
+
+		for (UInt32 i = 0; i < n; i++) {
+			/* b1v164: channels 1-2 the wired headphones' L/R, 3 the receiver: what is not muted, summed */
+			int r = receiver_muted ? 0 : in[4 * i + 2];
+			int l = r + (hp_muted ? 0 : (int)lrintf(in[4 * i] * hp_gain));
+			int rr = r + (hp_muted ? 0 : (int)lrintf(in[4 * i + 1] * hp_gain));
+
+			out[2 * i] = (SInt16)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+			out[2 * i + 1] = (SInt16)(rr > 32767 ? 32767 : rr < -32768 ? -32768 : rr);
+		}
+		(void)write(sink, out, (size_t)n * HAKIOS_AUDIO_FRAME);
+		in += 4 * n;
+		frames -= n;
+	}
+}
+
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
     __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
@@ -1069,12 +1430,43 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	}
 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
 		codec_read(buffer, frames);
+		/* b1v181: a VoLTE call's uplink, when the audio server does not give it to the Baseband Voice device */
+		voice_uplink(VOICE_CODEC, buffer, frames, 1);
+	} else if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_BASEBAND_INPUT) {
+		/* b1v181: a VoLTE call's downlink (the far end's voice), or silence */
+		memset(buffer, 0, (size_t)frames * 2);
+		voice_downlink(VOICE_BASEBAND, buffer, frames, 1, 1, false);
 	} else if (operation == kAudioServerPlugInIOOperationReadInput) {
 		/* the speaker's and Hawking's inputs: silence */
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_CODEC_OUTPUT) {
+		/* b1v181: a VoLTE call's downlink mixed in here when the audio server does not play it (receiver channel 3,
+		 * headphones 1-2, whichever is not muted) */
+		voice_played(VOICE_CODEC, buffer, frames, 4);
+		voice_downlink(VOICE_CODEC, buffer, frames, 4, (receiver_muted ? 0u : 4u) | (hp_muted ? 0u : 3u), true);
+		receiver_write(buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_BASEBAND_OUTPUT) {
+		/* the call's uplink: to the modem (b1v181: a VoLTE call's, encoded) */
+		voice_uplink(VOICE_BASEBAND, buffer, frames, 1);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+		if (stream != OBJECT_ACTUATOR_OUTPUT) {
+			voice_played(VOICE_SPEAKER, buffer, frames, d->output_channels);
+			voice_downlink(VOICE_SPEAKER, buffer, frames, d->output_channels, (1u << d->output_channels) - 1, true);
+			/*
+			 * (the codec's output is what plays now.) b1v189: with the wired headphones a route of their own (the
+			 * codec's channels 1-2) the speaker device runs as well -- its "Wired Headphones Reference" port -- and
+			 * what it wrote went into the one sink between the codec's writes: "âm thanh tai nghe bị ngắt quãng".
+			 * While the codec plays to the headphones the speaker's writes are dropped, silent or not.
+			 */
+			if (stream == OBJECT_SPEAKER_OUTPUT && codec_heard_at != 0 &&
+			    (Float64)(mach_absolute_time() - codec_heard_at) < ticks_per_frame * HAKIOS_AUDIO_RATE / 20 &&
+			    ((!hp_muted && route_known && route.jack != 0) || silent(buffer, frames * d->output_channels))) {
+				written += frames;
+				return 0;
+			}
+		}
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;

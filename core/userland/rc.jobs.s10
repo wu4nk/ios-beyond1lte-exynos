@@ -1,0 +1,19 @@
+# Commands run by the launchd job com.hakios.demo (see com.hakios.demo.plist).
+# The Galaxy S10 (devices/beyond1lte/build-s10.sh): cputop every 5 s for the whole run, to say which
+# processes keep all five cores busy (the kernel's "load:" lines say how busy they are)
+/redwood/bin/hello_dyn started by launchd
+/redwood/bin/svc_test
+/redwood/bin/surf_test
+/bin/ps -A
+# (no "swipe up to open" here any more: the S10's own touch screen works, b1v106; the swipe came as a phantom touch)
+# the widget extensions in the background, so that an application being opened has the cores (src/widget_bg.c)
+/redwood/bin/widget_bg 2 &
+# /private/var, a 640 MiB volume, kept from filling up (full, SpringBoard exited: src/var_janitor.c)
+/redwood/bin/var_janitor 60 &
+# the kernel's log on the flash every 3 s (b1v183: 10 s lost the last seconds before a freeze in a call): a cold reset (the keys) keeps it (src/klogd.c; install-twrp.sh klog)
+/redwood/bin/klogd 3 &
+/redwood/bin/cputop 5 &
+# SpringBoard's and backboardd's main-thread stacks when one is held 2 s (sampled every 0.5 s), on the flash at once (src/hangwatch.c)
+/redwood/bin/hangwatch 500 2000 &
+# a VoLTE call's voice without the audio server, in the kernel's self-test calls only (boot-arg s10_vt; src/voice_test.c)
+/redwood/bin/voice_test 150 &

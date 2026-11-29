@@ -222,10 +222,18 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'soft
         'osanalytics', 'lockdown', 'audio', 'jetsamproperties',
         'purplebuddy', 'restore', 'usb', 'accessoryd',
         'mobileassetd', 'bird',
+        # Visual Voicemail (com.apple.voicemail.vmd): with no modem it spins, 50 to 90% of a core for minutes from the
+        # first time the Phone app is opened (run 2026-11-27zk)
+        'voicemail',
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # Darwin userland 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
-        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced')
+        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced',
+        # Personal Hotspot (misd, com.apple.MobileInternetSharing): nothing to share here (no mobile data interface),
+        # and Control Center's connectivity module froze the phone when it was opened out (b1v126-b1v131): SpringBoard's
+        # main thread in ConnectivityModule -> Netrb -> dispatch_sync on Netrb's queue, which waited on misd for ever
+        # (hangwatch, b1v131). Without the job the lookup fails at once and the module shows Hotspot off.
+        'MobileInternetSharing')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())

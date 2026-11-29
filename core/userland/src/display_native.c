@@ -11,6 +11,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +41,7 @@ static unsigned keyboard_tree_calls, emoji_calls;
 static void
 say(const char *format, ...)
 {
-	char line[512];
+	char line[1200];
 	va_list list;
 	va_start(list, format);
 	int length = vsnprintf(line, sizeof(line), format, list);
@@ -60,6 +61,8 @@ supported_pixels(double width, double height)
 		return full_panel_profile && width == 1080 && height == 2220;
 	if (canvas_height == 2442)
 		return full_panel_profile && width == 1188 && height == 2442;
+	if (canvas_height == 2508)      /* the Galaxy S10's 1440 x 3040 panel (9:19): 1188 x 2508, enlarged 1.2121 both ways */
+		return full_panel_profile && width == 1188 && height == 2508;
 	return (width == 1368 || width == 1440) && height == 2960;
 }
 
@@ -76,7 +79,8 @@ logical_width(double pixels)
 	return (pixels == 1440 || pixels == 1080 || pixels == 1188) ? (integral_point_grid ? 396.0 : pixels * 812.0 / canvas_height) : 375.0;
 }
 
-static double logical_height(void) { return integral_point_grid ? 814.0 : 812.0; }
+/* three pixels a point on the integral grid: 396 x 814 on the S9+'s 1188 x 2442, 396 x 836 on the S10's 1188 x 2508 */
+static double logical_height(void) { return integral_point_grid ? (canvas_height == 2508 ? 836.0 : 814.0) : 812.0; }
 static double native_density(void) { return canvas_height / logical_height(); }
 
 #include "keyboard_native.inc"
@@ -176,6 +180,12 @@ native_status_insets(id self, SEL command)
 		/* Keep carrier and battery clear of the S9+'s curved top corners. */
 		result.leading = fmax(result.leading, 18.0);
 		result.trailing = fmax(result.trailing, 18.0);
+		/*
+		 * The Galaxy S10's front camera is a hole in the panel's top right, about 90 to 190 of its 1440 pixels from the
+		 * right edge: 25 to 52 points of the 396. The battery and the clock's side are kept left of it.
+		 */
+		if (canvas_height == 2508)
+			result.trailing = fmax(result.trailing, 58.0);
 	}
 	return result;
 }
@@ -231,12 +241,192 @@ native_keyboard_layout(id self, SEL command)
 	}
 }
 
+/*
+ * Boot-arg sb_trailing=N (1 to 120): the status bar's trailing region (signal, Wi-Fi, battery) drawn N points further
+ * left, whatever the display's size: on the Galaxy S10 its front camera is a hole in the panel's top right, about 23
+ * to 49 points of the iPhone's 375 from the right edge, where the battery is. The region keeps its layout; after each
+ * of the status bar's layouts its view is given a translation (which a layout does not touch). In every program this
+ * library is inserted into (build.sh INJECT): SpringBoard's status bar and an application's own.
+ */
+typedef struct { double a, b, c, d, tx, ty; } StatusTransform;
+static double status_trailing_shift;
+static void (*original_status_layout)(id, SEL);
+static unsigned status_shift_calls;
+
+/*
+ * The views on the right half of the status bar, the highest of them that lie wholly there (the trailing region's
+ * items: signal, Wi-Fi, battery; found by where they are, not by UIKit's private names, which are not the same in every
+ * release), each given the translation; a view across the middle is looked into. Its own translation is taken off its
+ * frame first: the test is the same however often it runs.
+ */
+/* the views moved, and the centre each was given: one found there still is moved already, one elsewhere was laid out */
+static struct { id view; double x, y; } moved_views[32];
+
+static bool
+moved_already(id view, CGPoint c)
+{
+	for (unsigned i = 0; i < 32; i++)
+		if (moved_views[i].view == view)
+			return moved_views[i].x == c.x && moved_views[i].y == c.y;
+	return false;
+}
+
+static void
+remember_moved(id view, CGPoint c)
+{
+	unsigned slot = 0;
+	for (unsigned i = 0; i < 32; i++) {
+		if (moved_views[i].view == view || moved_views[i].view == NULL) {
+			slot = i;
+			break;
+		}
+		slot = (unsigned)(((uintptr_t)view >> 4) % 32);
+	}
+	moved_views[slot].view = view;
+	moved_views[slot].x = c.x;
+	moved_views[slot].y = c.y;
+}
+
+/* (sb_trailing's log: a moved item, what is above it up to the bar, what could hide it: masks, clipping, alpha) */
+static void
+describe_status_item(id item, id bar)
+{
+	for (id node = item; node; node = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("superview"))) {
+		CGRect f = ((CGRect (*)(id, SEL))objc_msgSend)(node, sel_registerName("frame"));
+		CGRect w = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(node, sel_registerName("convertRect:toView:"),
+		    ((CGRect (*)(id, SEL))objc_msgSend)(node, sel_registerName("bounds")), bar);
+		id layer = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("layer"));
+		id mask = layer ? ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("mask")) : NULL;
+		CGRect mf = mask ? ((CGRect (*)(id, SEL))objc_msgSend)(mask, sel_registerName("frame")) : (CGRect){{0, 0}, {0, 0}};
+		id mask_view = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("maskView"));
+		say("sb_trailing: %s:   %s frame %.0f,%.0f %.0fx%.0f, in the bar %.0f..%.0f; alpha %.2f%s%s%s%s mask %s %.0f,%.0f "
+		    "%.0fx%.0f%s\n", getprogname(), object_getClassName(node), f.origin.x, f.origin.y, f.size.width,
+		    f.size.height, w.origin.x, w.origin.x + w.size.width,
+		    ((double (*)(id, SEL))objc_msgSend)(node, sel_registerName("alpha")),
+		    ((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isHidden")) ? " HIDDEN" : "",
+		    ((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("clipsToBounds")) ? " clips" : "",
+		    layer && ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("masksToBounds")) ? " masksToBounds" : "",
+		    mask_view ? " has a maskView" : "", mask ? object_getClassName(mask) : "none", mf.origin.x, mf.origin.y,
+		    mf.size.width, mf.size.height, node == bar ? " (the bar)" : "");
+		if (node == bar) break;
+	}
+}
+
+static unsigned
+shift_right_half(id view, id bar, double width, unsigned depth, char *names, size_t room)
+{
+	SEL transform_get = sel_registerName("transform"), transform_set = sel_registerName("setTransform:");
+	id subviews = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
+	unsigned long count = subviews ? ((unsigned long (*)(id, SEL))objc_msgSend)(subviews, sel_registerName("count")) : 0;
+	unsigned moved = 0;
+
+	for (unsigned long i = 0; i < count && i < 64; i++) {
+		id sub = ((id (*)(id, SEL, unsigned long))objc_msgSend)(subviews, sel_registerName("objectAtIndex:"), i);
+		CGRect f = ((CGRect (*)(id, SEL))objc_msgSend)(sub, sel_registerName("frame"));
+		StatusTransform t = ((StatusTransform (*)(id, SEL))objc_msgSend)(sub, transform_get);
+		CGPoint c = ((CGPoint (*)(id, SEL))objc_msgSend)(sub, sel_registerName("center"));
+		bool already = moved_already(sub, c);
+		if (already)
+			f.origin.x += status_trailing_shift;     /* (this one moved already: where it was laid out) */
+		CGRect r = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(view, sel_registerName("convertRect:toView:"), f, bar);
+		if (f.size.width <= 0 || f.size.height <= 0) continue;
+		/* (a plain UIView here is a region's container or mask: moved, it takes what it shows with it, or hides it) */
+		bool plain = strcmp(object_getClassName(sub), "UIView") == 0;
+		if (r.origin.x >= width * 0.5 && r.size.width < width * 0.5 && !plain) {
+			/*
+			 * its centre moved, not a transform: a transformed layer is not drawn by this port's render server
+			 * (b1v026/27: the battery moved so, at x 291, alpha 1, no mask, shown nowhere). A layout puts the centre
+			 * back; it is moved again after each.
+			 */
+			if (t.a != 1 || t.b != 0 || t.c != 0 || t.d != 1 || t.tx != 0 || t.ty != 0) {
+				StatusTransform identity = { 1, 0, 0, 1, 0, 0 };
+				if (t.tx == -status_trailing_shift)
+					((void (*)(id, SEL, StatusTransform))objc_msgSend)(sub, transform_set, identity);
+			}
+			if (!already) {
+				c.x -= status_trailing_shift;
+				((void (*)(id, SEL, CGPoint))objc_msgSend)(sub, sel_registerName("setCenter:"), c);
+				remember_moved(sub, c);
+			}
+			moved++;
+			if (status_shift_calls < 2)
+				describe_status_item(sub, bar);
+			size_t used = strlen(names);
+			if (used + 40 < room)
+				snprintf(names + used, room - used, " %s@%.0f+%.0f in %s%s", object_getClassName(sub), r.origin.x,
+				    r.size.width, object_getClassName(view),
+				    ((BOOL (*)(id, SEL))objc_msgSend)(view, sel_registerName("clipsToBounds")) ? " (clips)" : "");
+		} else if (r.origin.x + r.size.width > width * 0.5 && depth < 6) {
+			moved += shift_right_half(sub, bar, width, depth + 1, names, room);
+		}
+	}
+	return moved;
+}
+
+static void
+shift_status_trailing(id bar)
+{
+	CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(bar, sel_registerName("bounds"));
+	char names[900] = "";
+	unsigned moved;
+
+	if (b.size.width < 200) return;
+	moved = shift_right_half(bar, bar, b.size.width, 0, names, sizeof(names));
+	if (__atomic_fetch_add(&status_shift_calls, 1, __ATOMIC_RELAXED) < 4)
+		say("sb_trailing: %s: status bar %s %.0fx%.0f: %u views moved %.0f points left:%s\n", getprogname(),
+		    object_getClassName(bar), b.size.width, b.size.height, moved, status_trailing_shift, names);
+}
+
+static void
+shifted_status_layout(id self, SEL command)
+{
+	original_status_layout(self, command);
+	shift_status_trailing(self);
+	/* (its items' own layouts come after this one, in the same pass: once more when they are done) */
+	((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
+	dispatch_async(dispatch_get_main_queue(), ^{
+		shift_status_trailing(self);
+		((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+	});
+}
+
+static void
+install_status_trailing_shift(const char *args)
+{
+	const char *arg = strstr(args, "sb_trailing=");
+	if (arg == NULL || (arg != args && arg[-1] != ' ')) return;
+	double shift = atof(arg + 12);
+	say("sb_trailing: %s: asked for %.0f points\n", getprogname(), shift);
+	if (!(shift >= 1 && shift <= 120)) return;
+	if (dlopen("/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore", RTLD_NOW) == NULL) {
+		say("sb_trailing: %s: UIKitCore does not open: %s\n", getprogname(), dlerror());
+		return;
+	}
+	Class bar = objc_getClass("_UIStatusBar");
+	SEL layout = sel_registerName("layoutSubviews");
+	Method method = bar ? class_getInstanceMethod(bar, layout) : NULL;
+	if (method == NULL || strcmp(method_getTypeEncoding(method), "v16@0:8") != 0) {
+		say("sb_trailing: %s: no -[_UIStatusBar layoutSubviews] as expected: not moved\n", getprogname());
+		return;
+	}
+	status_trailing_shift = shift;
+	/* the class's own method (class_replaceMethod), so a subclass's call to super comes here once */
+	original_status_layout = (void (*)(id, SEL))method_getImplementation(method);
+	class_replaceMethod(bar, layout, (IMP)shifted_status_layout, "v16@0:8");
+	say("sb_trailing: %s: -[_UIStatusBar layoutSubviews] hooked\n", getprogname());
+}
+
 __attribute__((constructor)) static void
 install_native_display(void)
 {
 	char args[1024] = "";
 	size_t size = sizeof(args)-1;
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return;
+	say("fb_nativeui: %s: the display library is in\n", getprogname());
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		say("fb_nativeui: %s: kern.bootargs unreadable\n", getprogname());
+		return;
+	}
+	install_status_trailing_shift(args);
 	const char *arg = strstr(args, "fb_nativeui=");
 	if (arg == NULL || (arg != args && arg[-1] != ' ') || (arg[12] != '1' && arg[12] != '2') ||
 	    (arg[13] != '\0' && arg[13] != ' ')) return;
@@ -254,12 +444,19 @@ install_native_display(void)
 	}
 	const char *integer_width = strstr(args, "fbwidth=1188");
 	const char *integer_height = strstr(args, "fbheight=2442");
-	if (integer_width && (integer_width == args || integer_width[-1] == ' ') &&
-	    (integer_width[12] == '\0' || integer_width[12] == ' ') &&
+	const char *s10_height = strstr(args, "fbheight=2508");
+	BOOL integer_width_ok = integer_width && (integer_width == args || integer_width[-1] == ' ') &&
+	    (integer_width[12] == '\0' || integer_width[12] == ' ');
+	if (integer_width_ok &&
 	    integer_height && (integer_height == args || integer_height[-1] == ' ') &&
 	    (integer_height[13] == '\0' || integer_height[13] == ' ')) {
 		full_panel_profile = YES;
 		canvas_height = 2442.0;
+	}
+	if (integer_width_ok && s10_height && (s10_height == args || s10_height[-1] == ' ') &&
+	    (s10_height[13] == '\0' || s10_height[13] == ' ')) {
+		full_panel_profile = YES;
+		canvas_height = 2508.0;
 	}
 	integral_point_grid = full_panel_profile && arg[12] == '2';
 	say("fb_nativeui: %s: constructor entered\n", getprogname());

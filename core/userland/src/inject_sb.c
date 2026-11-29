@@ -30,6 +30,7 @@
  *       com.hakios.unlock      what the lock screen does after "swipe up to open"
  *       com.hakios.layers      write down the layers SpringBoard has on the screen: see layers()
  *       com.hakios.switcher    open the switcher of running applications: see switcher()
+ *       com.hakios.ringer.toggle  silent mode turned over, its banner shown (the S10's Bixby key): see ringer_toggle()
  *     In any other program given this library (INJECT in build.sh) only the last of them is
  *     answered, with that program's layers: its windows' and those of its CoreAnimation contexts
  *     that have no window (chronod's, where the home screen's widgets are drawn: rc.jobs.widgets).
@@ -48,6 +49,7 @@
 #include <mach/mach_time.h>
 #include <notify.h>
 #include <objc/message.h>
+#include <objc/objc-exception.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <stdarg.h>
@@ -367,7 +369,85 @@ battery_power_source(void)
  */
 static void (*original_update_signal_item)(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter);
 static id cellular_aggregator;
-static int cellular_last_bars = -2, cellular_said;
+static int cellular_last_bars[2] = { -2, -2 }, cellular_said;
+
+/*
+ * Nothing is forced while the aggregator is being made: +[SBMainStatusBarStateProvider sharedInstance] runs its
+ * item updaters from its once block, and an exception there is SpringBoard's abort at every start, so the Apple
+ * logo stays (b1v094, the first phone whose modem did register: 20 aborts, SpringBoard's once block in each).
+ * cellular_ready is set by the 3 s timer once the aggregator exists (the timer runs from the main run loop, so
+ * never inside that once block), and the items are asked to update then. A marker file is there around each forcing:
+ * if one is left at start, the last forcing did not come back (an exception), and forcing is left off for good.
+ */
+/*
+ * b1v095: the forcing did throw (once, from the timer, on the main queue), and that start left the single marker:
+ * so each kind has its own (the bars, the network's name, the signal mode), and only the kind that threw is left off
+ * after it; the exception itself (its name and reason) is said by an uncaught-exception handler, for the next fix.
+ */
+enum { FORCE_SIGNAL, FORCE_SERVICE, FORCE_MODE, FORCE_KINDS };
+static const char *const cellular_marks[FORCE_KINDS] = {
+	"/var/tmp/hakios-cellular-forcing.signal.2", "/var/tmp/hakios-cellular-forcing.service.2", "/var/tmp/hakios-cellular-forcing.mode.2",
+};
+static int cellular_ready, cellular_off[FORCE_KINDS], cellular_forcing = -1;
+
+static void
+cellular_mark(int kind, int on)
+{
+	if (on) {
+		int fd = open(cellular_marks[kind], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+		if (fd >= 0) {
+			close(fd);
+		}
+		cellular_forcing = kind;
+	} else {
+		unlink(cellular_marks[kind]);
+		cellular_forcing = -1;
+	}
+}
+
+static int
+cellular_may_force(int kind)
+{
+	return cellular_ready && !cellular_off[kind];
+}
+
+static const char *
+objc_text(id object, const char *selector)
+{
+	id value = object ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector)) : nil;
+	const char *text = value ? ((const char *(*)(id, SEL))objc_msgSend)(value, sel_registerName("UTF8String")) : NULL;
+
+	return text ? text : "?";
+}
+
+static void (*previous_uncaught)(id exception);
+
+static void
+cellular_uncaught(id exception)
+{
+	static const char *const kinds[FORCE_KINDS] = { "the bars", "the network's name", "the signal mode" };
+
+	say("hakios: uncaught exception %s: %s (%s)\n", objc_text(exception, "name"), objc_text(exception, "reason"),
+	    cellular_forcing >= 0 ? kinds[cellular_forcing] : "not while the status bar's items were forced");
+	{
+		id stack = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("callStackReturnAddresses"));
+		unsigned long n = stack ? ((unsigned long (*)(id, SEL))objc_msgSend)(stack, sel_registerName("count")) : 0;
+		char line[400];
+		int at = 0;
+
+		for (unsigned long k = 0; k < n && k < 24 && at < (int)sizeof(line) - 24; k++) {
+			id number = ((id (*)(id, SEL, unsigned long))objc_msgSend)(stack, sel_registerName("objectAtIndex:"), k);
+			unsigned long long a = ((unsigned long long (*)(id, SEL))objc_msgSend)(number, sel_registerName("unsignedLongLongValue"));
+
+			at += snprintf(line + at, sizeof(line) - at, " %#llx", a);
+		}
+		say("hakios: uncaught exception: thrown from%s\n", at ? line : " (no addresses)");
+	}
+	if (previous_uncaught) {
+		previous_uncaught(exception);
+	}
+}
 
 /* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
 struct block_layout {
@@ -377,12 +457,34 @@ struct block_layout {
 };
 #define BLOCK_CALL(block, type, ...) ((type)((struct block_layout *)(block))->invoke)((block), __VA_ARGS__)
 
+/*
+ * The first SIM's items are the ones given SIM info (signal item 4, service item 6); the second's (5, 7) come with
+ * none, as Darwin has no second SIM of its own: they show the kernel's second slot (kern.hakios.cellular2_*), and only
+ * while the phone has two (kern.hakios.cellular_sims) and that one is registered.
+ */
+static int
+cell_int(int second, const char *field)
+{
+	char name[64];
+
+	snprintf(name, sizeof(name), "kern.hakios.cellular%s_%s", second ? "2" : "", field);
+	return sysctl_int(name);
+}
+
 static void
 update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter)
 {
-	int up = sysctl_int("kern.hakios.cellular_up"), registered = sysctl_int("kern.hakios.cellular_registered");
-	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
+	int second = sim == nil;
+	int up = sysctl_int("kern.hakios.cellular_up"), registered = cell_int(second, "registered");
+	int bars = cell_int(second, "bars"), dbm = cell_int(second, "dbm");
 	int shown;
+
+	if (second && sysctl_int("kern.hakios.cellular_sims") < 2) {
+		up = registered = 0;            /* one slot: the second item stays Darwin's */
+	}
+	if (second) {
+		up = registered;                /* the second's item only while that SIM is registered */
+	}
 
 	cellular_aggregator = self;
 	if (original_update_signal_item) {
@@ -406,13 +508,15 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	 * real reading (within a minute) stands in for it.
 	 */
 	{
-		static int last_dbm;
-		static time_t last_dbm_at;
+		static int last_dbms[2];
+		static time_t last_dbm_ats[2];
+		int last_dbm = last_dbms[second];
+		time_t last_dbm_at = last_dbm_ats[second];
 		time_t now = time(NULL);
 
 		if (dbm < 0) {
-			last_dbm = dbm;
-			last_dbm_at = now;
+			last_dbms[second] = dbm;
+			last_dbm_ats[second] = now;
 		} else if (last_dbm < 0 && now - last_dbm_at < 60) {
 			dbm = last_dbm;
 		}
@@ -427,14 +531,16 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	if (shown > 5) {
 		shown = 5;
 	}
-	if ((up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
-		BLOCK_CALL(setter, void (*)(void *, void *, int), data, shown);
+	if (cellular_may_force(FORCE_SIGNAL) && (up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
+		cellular_mark(FORCE_SIGNAL, 1);
+		BLOCK_CALL(setter, void (*)(void *, int), shown);      /* (16.5: the bars alone; the block has the data) */
 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
-		if (shown != cellular_last_bars) {
+		cellular_mark(FORCE_SIGNAL, 0);
+		if (shown != cellular_last_bars[second]) {
 			say("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
 		}
 	}
-	cellular_last_bars = shown;
+	cellular_last_bars[second] = shown;
 }
 
 static void (*original_update_service_item)(id self, SEL sel, long item, void *data, id sim, id other, void *g1, void *s1, void *g2, void *s2,
@@ -450,27 +556,34 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
     void *g4, void *s4)
 {
 	static int said;
-	static char shown[64];
+	static char shown[2][64];
 	char name[64] = "";
 	size_t size = sizeof(name) - 1;
-	int registered = sysctl_int("kern.hakios.cellular_registered");
+	int second = sim == nil;
+	int registered = cell_int(second, "registered");
 
+	if (second && sysctl_int("kern.hakios.cellular_sims") < 2) {
+		registered = 0;
+	}
 	if (original_update_service_item) {
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
 	}
-	sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
+	sysctlbyname(second ? "kern.hakios.cellular2_operator" : "kern.hakios.cellular_operator", name, &size, NULL, 0);
 	if (said++ < 4) {
 		say("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
 		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);
 	}
-	if (registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
+	if (cellular_may_force(FORCE_SERVICE) && registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
 		CFStringRef string = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
 
 		if (string != NULL) {
-			BLOCK_CALL(s1, void (*)(void *, void *, CFStringRef), data, string);
+			cellular_mark(FORCE_SERVICE, 1);
+			BLOCK_CALL(s1, void (*)(void *, CFStringRef), string); /* (16.5: the string alone -- given the data first, it
+			                                                          sent getCString: to it: b1v096's exception) */
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
-			if (strcmp(shown, name) != 0) {
-				snprintf(shown, sizeof(shown), "%s", name);
+			cellular_mark(FORCE_SERVICE, 0);
+			if (strcmp(shown[second], name) != 0) {
+				snprintf(shown[second], sizeof(shown[second]), "%s", name);
 				say("hakios: cellular: service \"%s\" shown (item %ld)\n", name, item);
 			}
 			CFRelease(string);
@@ -500,8 +613,14 @@ set_signal_mode(id self, SEL sel, long mode)
 		said_modes |= 1u << mode;
 		say("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
 	}
-	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
+	if (cellular && cellular_may_force(FORCE_MODE) && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
 		wanted = cellular_active_mode;
+	}
+	if (wanted != mode) {
+		cellular_mark(FORCE_MODE, 1);
+		original_set_signal_mode(self, sel, wanted);
+		cellular_mark(FORCE_MODE, 0);
+		return;
 	}
 	original_set_signal_mode(self, sel, wanted);
 }
@@ -530,6 +649,50 @@ signal_view_hook(void)
 static void
 cellular_hook(void)
 {
+	/*
+	 * SpringBoard's starts counted for hakios-ccd (src/commcenter.m, CoreTelephony's server here): three starts without
+	 * a minute's run and it refuses CoreTelephony's clients, so its answers cannot keep the phone from coming up.
+	 */
+	{
+		int starts = 0;
+		FILE *f = fopen("/var/tmp/hakios-sb.starts", "r");
+
+		if (f) {
+			if (fscanf(f, "%d", &starts) != 1) {
+				starts = 0;
+			}
+			fclose(f);
+		}
+		f = fopen("/var/tmp/hakios-sb.starts", "w");
+		if (f) {
+			fprintf(f, "%d\n", starts + 1);
+			fclose(f);
+		}
+		if (starts >= 2) {
+			say("hakios: SpringBoard's start %d without a minute's run between: hakios-ccd will refuse CoreTelephony\n", starts + 1);
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			FILE *g = fopen("/var/tmp/hakios-sb.starts", "w");
+
+			if (g) {
+				fprintf(g, "0\n");
+				fclose(g);
+			}
+		});
+	}
+	/* the markers of b1v095/b1v096, whose block calls were wrong (the setters' arguments): those are fixed, so tried again */
+	unlink("/var/tmp/hakios-cellular-forcing");
+	unlink("/var/tmp/hakios-cellular-forcing.signal");
+	unlink("/var/tmp/hakios-cellular-forcing.service");
+	unlink("/var/tmp/hakios-cellular-forcing.mode");
+	for (int k = 0; k < FORCE_KINDS; k++) {
+		if (access(cellular_marks[k], F_OK) == 0) {
+			cellular_off[k] = 1;
+			say("hakios: cellular: %s is left from the last start: that forcing did not come back then; left off (remove "
+			    "the file to try it again)\n", cellular_marks[k]);
+		}
+	}
+	previous_uncaught = (void (*)(id))objc_setUncaughtExceptionHandler(cellular_uncaught);
 	signal_view_hook();
 	{
 		const char *service_selector = "_updateServiceItem:withData:SIMInfo:otherSIMInfo:serviceStringGetter:serviceStringSetter:"
@@ -590,16 +753,36 @@ cellular_hook(void)
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
 		static int last_registered = -2, last_bars = -2;
-		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		int registered = sysctl_int("kern.hakios.cellular_registered") | sysctl_int("kern.hakios.cellular2_registered") << 1;
+		int bars = sysctl_int("kern.hakios.cellular_bars") | sysctl_int("kern.hakios.cellular2_bars") << 4;
 
-		if ((registered != last_registered || bars != last_bars) && cellular_aggregator != nil) {
-			SEL update = sel_registerName("_updateSignalStrengthItem");
+		if (cellular_aggregator != nil && !cellular_ready) {
+			cellular_ready = 1;
+			say("hakios: cellular: the aggregator is made: its items may be forced from now on\n");
+		}
+		if ((registered != last_registered || bars != last_bars) && cellular_ready) {
+			SEL update = sel_registerName("_updateSignalStrengthItem"), service = sel_registerName("_updateServiceItem");
 
 			last_registered = registered;
 			last_bars = bars;
 			if (class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
 				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
 				say("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
+			}
+			if (class_getInstanceMethod(object_getClass(cellular_aggregator), service)) {
+				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, service);
+			}
+			/* and the second SIM's items (16.5: -_updateSecondarySignalStrengthItem, -_updateSecondaryServiceItem) */
+			{
+				static const char *const second[] = { "_updateSecondarySignalStrengthItem", "_updateSecondaryServiceItem" };
+
+				for (unsigned k = 0; k < 2; k++) {
+					SEL s2 = sel_registerName(second[k]);
+
+					if (class_getInstanceMethod(object_getClass(cellular_aggregator), s2)) {
+						((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, s2);
+					}
+				}
 			}
 		}
 	});
@@ -1399,6 +1582,95 @@ switcher(void)
 			return;
 		}
 	}
+}
+
+/*
+ * The ring/silent switch the iPhone has and this phone does not: the Galaxy S10's Bixby key is one (the kernel's
+ * hakios.exynos_keys.c, inject.c's send_button()), a press turning silent mode over -- com.hakios.ringer.toggle, answered
+ * on the main queue. SpringBoard's SBRingerControl keeps the state (isRingerMuted, setRingerMuted:) and shows the
+ * banner a switch's turn brings (activateRingerHUDFromMuteSwitch:, the switch's position: 0 silent, 1 ring), as
+ * SpringBoard does for the real switch. The SBRingerControl is asked of whoever has one (ringerControl), or is the one
+ * last seen answering isRingerMuted (that method watched from the start).
+ */
+static id ringer_control_seen;
+static BOOL (*original_is_ringer_muted)(id self, SEL selector);
+
+static BOOL
+is_ringer_muted_seen(id self, SEL selector)
+{
+	ringer_control_seen = self;
+	return original_is_ringer_muted(self, selector);
+}
+
+static void
+ringer_watch(void)
+{
+	Class cls = objc_getClass("SBRingerControl");
+	Method method = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("isRingerMuted")) : NULL;
+
+	if (method == NULL) {
+		say("hakios: ringer: no -[SBRingerControl isRingerMuted]: the ring/silent key will look for another way\n");
+		return;
+	}
+	original_is_ringer_muted = (BOOL (*)(id, SEL))method_getImplementation(method);
+	method_setImplementation(method, (IMP)is_ringer_muted_seen);
+}
+
+static id
+ringer_control(void)
+{
+	static const char *const owners[][2] = {
+		{ "UIApplication", "sharedApplication" }, { "SBMainWorkspace", "sharedInstance" },
+		{ "SBVolumeControl", "sharedInstance" }, { "SBMediaController", "sharedInstance" },
+	};
+	SEL getter = sel_registerName("ringerControl");
+
+	for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); i++) {
+		Class cls = objc_getClass(owners[i][0]);
+		id owner = cls != NULL && class_getClassMethod(cls, sel_registerName(owners[i][1])) != NULL ?
+		    SEND(id, cls, owners[i][1]) : NULL;
+
+		if (owner != NULL && class_getInstanceMethod(object_getClass(owner), getter) != NULL) {
+			id control = SEND(id, owner, "ringerControl");
+
+			if (control != NULL) {
+				return control;
+			}
+		}
+	}
+	return ringer_control_seen;
+}
+
+static void
+ringer_toggle(void)
+{
+	id control = ringer_control();
+	Class cls = control != NULL ? object_getClass(control) : NULL;
+	SEL hud = sel_registerName("activateRingerHUDFromMuteSwitch:");
+	Method shows;
+	char kind[8] = "";
+	BOOL muted;
+
+	if (cls == NULL || class_getInstanceMethod(cls, sel_registerName("isRingerMuted")) == NULL ||
+	    class_getInstanceMethod(cls, sel_registerName("setRingerMuted:")) == NULL) {
+		say("hakios: ringer: the ring/silent key pressed, and no SBRingerControl found (%s): nothing done\n",
+		    cls != NULL ? class_getName(cls) : "none");
+		return;
+	}
+	muted = !SEND(BOOL, control, "isRingerMuted");
+	SEND1(void, control, "setRingerMuted:", BOOL, muted);
+	shows = class_getInstanceMethod(cls, hud);
+	if (shows != NULL) {
+		/* (the argument as wide as the method takes it: a long's upper half is not left to chance) */
+		method_getArgumentType(shows, 2, kind, sizeof(kind));
+		if (kind[0] == 'q' || kind[0] == 'Q' || kind[0] == 'l' || kind[0] == 'L') {
+			((void (*)(id, SEL, long))objc_msgSend)(control, hud, muted ? 0 : 1);
+		} else {
+			((void (*)(id, SEL, int))objc_msgSend)(control, hud, muted ? 0 : 1);
+		}
+	}
+	say("hakios: ringer: silent mode %s (%s, now %s; the banner %s)\n", muted ? "ON" : "off", class_getName(cls),
+	    SEND(BOOL, control, "isRingerMuted") ? "muted" : "ringing", shows != NULL ? kind : "not shown: no such method");
 }
 
 /*
@@ -2466,7 +2738,15 @@ brightness_bridge(const char *arguments)
 	while (arg != NULL && arg != arguments && arg[-1] != ' ') {
 		arg = strstr(arg + 1, "brightness_bridge=");
 	}
-	if (arg == NULL || (mode = atoi(arg + 18)) <= 0) {
+	if (arg == NULL) {
+		/* the Galaxy S10 (its boot-args have no room left): on by itself, its panel driver is in (hakios.s6e3ha9.c) */
+		const char *platform = strstr(arguments, "loader_platform=beyond1lte");
+
+		if (platform == NULL) {
+			return;
+		}
+		mode = 1;
+	} else if ((mode = atoi(arg + 18)) <= 0) {
 		return;
 	}
 	library = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
@@ -2713,6 +2993,23 @@ hakios_springboard_init(void)
 	});
 	notify_register_dispatch("com.hakios.switcher", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		switcher();
+	});
+	ringer_watch();
+	/* (said once SpringBoard is up: in silent mode iOS plays its own sounds -- keys, lock, ringtones -- on the haptics only) */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		id control = ringer_control();
+		BOOL muted = control != NULL && SEND(BOOL, control, "isRingerMuted");
+
+		/* no switch on this phone to say where it is: every boot starts ringing, Bixby turns it over from there */
+		if (muted) {
+			SEND1(void, control, "setRingerMuted:", BOOL, NO);
+		}
+		say("hakios: ringer: at start, %s\n", control == NULL ? "no SBRingerControl seen yet" :
+		    muted ? (SEND(BOOL, control, "isRingerMuted") ? "silent mode, and it did NOT turn off" :
+		    "silent mode (kept from the last run): turned off, ringing") : "ringing");
+	});
+	notify_register_dispatch("com.hakios.ringer.toggle", &token, dispatch_get_main_queue(), ^(__unused int t) {
+		ringer_toggle();
 	});
 	{
 		char args[1024] = "";

@@ -117,3 +117,10 @@ hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t id)
 	}
 	return ok;
 }
+
+/* (this backend shares blue-first pixels only: the others are copied) */
+int
+hakios_gl_surface_texture_as(struct hakios_gl *gl, uint32_t id, unsigned format)
+{
+	return format == 0 ? hakios_gl_surface_texture(gl, id) : 0;
+}
