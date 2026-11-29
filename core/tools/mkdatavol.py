@@ -21,6 +21,7 @@ The Galaxy S9 has no darwin: Android's USERDATA, given up, is the data volume, a
 (drivers/storage/hakios.ufs.c and xnuloader/loader.c: data_part; init: var_hfs=ufs_USERDATA_data). TWRP has no
 fastboot sparse images to flash, so for it:
 
+usage: mkdatavol.py --tail BLOCKS OUTDIR [MKFS]       (the Galaxy S10: the end of hakios, 512 MiB at least)
 usage: mkdatavol.py --userdata BLOCKS OUTDIR [MKFS]   (BLOCKS: USERDATA's size in blocks of 4096, as TWRP's
                                                       blockdev --getsize64 /dev/block/by-name/USERDATA / 4096 says)
 
@@ -87,9 +88,9 @@ def mkfs_file(mkfs, path):
         subprocess.run(['hdiutil', 'detach', disk], check=True, capture_output=True)
 
 
-def userdata(blocks, outdir, mkfs):
-    """The S9's USERDATA: the volume's two used stretches, for dd from TWRP."""
-    if blocks < 262144:
+def userdata(blocks, outdir, mkfs, least=262144):
+    """The S9's USERDATA: the volume's two used stretches, for dd from TWRP. (The S10's end of hakios: --tail.)"""
+    if blocks < least:
         sys.exit('mkdatavol.py: USERDATA has to be at least 1 GiB (262144 blocks): the kernel and the loader refuse less')
     os.makedirs(outdir, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=outdir) as tmp:
@@ -123,6 +124,13 @@ def userdata(blocks, outdir, mkfs):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == '--tail':
+        # the Galaxy S10: the end of hakios past the system image (drivers/storage/hakios.ufs.c UFS_TAIL_FIRST), at
+        # least 512 MiB; written by TWRP at that block of hakios (devices/beyond1lte/install-twrp.sh data)
+        if len(sys.argv) not in (4, 5):
+            sys.exit(__doc__)
+        userdata(int(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else 'mkfs.hfsplus', least=131072)
+        return
     if len(sys.argv) >= 2 and sys.argv[1] == '--userdata':
         if len(sys.argv) not in (4, 5):
             sys.exit(__doc__)
