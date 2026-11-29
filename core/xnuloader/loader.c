@@ -1150,7 +1150,12 @@ static const struct platform platform_crownlte = {
  *     exynos_wdt_start is not right for it, so it is not armed (exynos_wdt 0) until written for this SoC;
  *   - no RAM log yet: the 9810's pstore address is ordinary RAM here;
  *   - nothing is written to UFS (data_part NULL, ufs_hc 0): the phone keeps Android on slot A and Windows on slot B.
- * The payload lands at 0xA8000000 (payload_landings), already outside every keep-out: nothing to move.
+ * The payload lands at 0xA8000000 (payload_landings) under the older boot shim, but at 0xF0000000 under the UEFI the
+ * phone runs now (the log's "layout: payload f0000000..f3ffffff, ... panic log f3f00000"): the CP's modem_if, which
+ * the kernel's modem driver (drivers/modem/hakios.shannon.c) hands to the CP and EL3 then guards. So it is moved out
+ * first, as on the S9 (payload_move): to 64 MiB of RAM UEFI gives below 0xF0000000 (payload_below; a fixed 0xA8000000
+ * hung this loader before its first log, b1v090), outside XNU's window in the upper bank: the panic log goes with it.
+ * The driver starts nothing while /pram is still in the CP's memory (b1v191 without this field: no SIM, no signal).
  */
 static const struct platform platform_beyond1lte = {
 	.name = "beyond1lte", .io_base = 0x10000000, .io_size = 0x10000000,
@@ -1159,6 +1164,7 @@ static const struct platform platform_beyond1lte = {
 	.small_cores = 0x0f, .timer_hz = 26000000, .fb_base = 0xCA000000,
 	.log_other_cpu = 1, .recovery_pmu = 0x15860000, .pmu_swreset = 0x3A00, .pmu_swreset_value = 2,
 	.affinity_unreliable = 1,
+	.payload_below = 0xF0000000,
 	/*
 	 * Samsung's pstore on this board: reserved-memory/debug_snapshot/log_pstore = 0xEB308000 + 32 KiB in the S10's own
 	 * device tree (exynos-woa Platform/Beyond1LtePkg/FdtBlob/beyond1lte.dtb), split as on the S9: the first half
