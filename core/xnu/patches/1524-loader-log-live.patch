@@ -1,0 +1,160 @@
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -37,9 +37,9 @@
+  * recent part (a ring); room is left for what is appended on the way out (the kernel message
+  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
+  */
+-#define LOADER_LOG_SIZE (1536 * 1024)
+-#define LOADER_LOG_HEAD (256 * 1024)
+-#define LOADER_LOG_RING (1024 * 1024)
++#define LOADER_LOG_SIZE (6656 * 1024)        /* (patch 1514: 1 MB + 5 MB, the live log carries the whole of the kernel's now) */
++#define LOADER_LOG_HEAD (1024 * 1024)
++#define LOADER_LOG_RING (5120 * 1024)
+ 
+ #if defined(GENERIC_GIC_V3_IRQ)
+ extern void gic_v3_irq_quiesce(void);
+@@ -98,6 +98,115 @@
+ static void loader_log_put_locked(char c);
+ 
+ /*
++ * Patch 1514: the kernel's message buffer (printf, IOLog, the kernel's os_log) comes here as it is written
++ * (bsd/kern/subr_log.c, loader_log_msgbuf_putc()), a line at a time. Many drivers say a line both through
++ * loader_log_line() and printf(): a line loader_log_line() wrote a moment ago (one of its last 32) is not
++ * written a second time. Hashes of those lines, FNV-1a, under the log's lock.
++ */
++#define LOADER_LOG_RECENT 32
++static uint32_t loader_log_recent[LOADER_LOG_RECENT];
++static uint32_t loader_log_recent_at;
++static uint32_t loader_log_line_hash = 2166136261u;     /* of the line loader_log_line() is in the middle of */
++static bool     loader_log_msgbuf_live;                 /* the message buffer has come here: not appended at the end */
++static char     loader_log_msgline[512];
++static uint32_t loader_log_msgline_len;
++
++static inline uint32_t
++loader_log_hash_step(uint32_t h, char c)
++{
++	return (h ^ (uint8_t)c) * 16777619u;
++}
++
++/* (the lock held) a character of loader_log_line()'s: where a line ends, its hash is remembered */
++static void
++loader_log_remember_locked(char c)
++{
++	if (c == '\n') {
++		if (loader_log_line_hash != 2166136261u) {
++			loader_log_recent[loader_log_recent_at++ % LOADER_LOG_RECENT] = loader_log_line_hash;
++		}
++		loader_log_line_hash = 2166136261u;
++	} else {
++		loader_log_line_hash = loader_log_hash_step(loader_log_line_hash, c);
++	}
++}
++
++static bool
++loader_log_lock_take(uint64_t *daif)
++{
++	bool locked = false;
++
++	*daif = __builtin_arm_rsr64("DAIF");
++	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
++	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
++		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
++	}
++	return locked;
++}
++
++static void
++loader_log_lock_give(bool locked, uint64_t daif)
++{
++	if (locked) {
++		os_atomic_store(&loader_log_lock, 0, release);
++	}
++	__builtin_arm_wsr64("DAIF", daif);
++}
++
++/* the line gathered from the message buffer: written, unless loader_log_line() just wrote it (dup) */
++static void
++loader_log_msgline_flush(bool newline)
++{
++	uint32_t h = 2166136261u;
++	uint64_t daif;
++	bool locked, dup = false;
++
++	for (uint32_t i = 0; i < loader_log_msgline_len; i++) {
++		h = loader_log_hash_step(h, loader_log_msgline[i]);
++	}
++	locked = loader_log_lock_take(&daif);
++	if (newline && loader_log_msgline_len != 0) {
++		for (uint32_t i = 0; i < LOADER_LOG_RECENT && !dup; i++) {
++			if (loader_log_recent[i] == h) {
++				loader_log_recent[i] = 0;
++				dup = true;
++			}
++		}
++	}
++	if (!dup) {
++		for (uint32_t i = 0; i < loader_log_msgline_len; i++) {
++			loader_log_put_locked(loader_log_msgline[i]);
++		}
++		if (newline) {
++			loader_log_put_locked('\n');
++		}
++	}
++	loader_log_lock_give(locked, daif);
++	loader_log_msgline_len = 0;
++}
++
++/* (bsd/kern/subr_log.c, under the BSD log's lock: one caller at a time) */
++void loader_log_msgbuf_putc(char c);
++
++void
++loader_log_msgbuf_putc(char c)
++{
++	loader_log_msgbuf_live = true;
++	if (c == '\r' || c == 0) {
++		return;
++	}
++	if (c == '\n') {
++		loader_log_msgline_flush(true);
++		return;
++	}
++	if (loader_log_msgline_len == sizeof(loader_log_msgline)) {
++		loader_log_msgline_flush(false);
++	}
++	loader_log_msgline[loader_log_msgline_len++] = c;
++}
++
++
++/*
+  * A second reader of every character the log gets, as it gets it: the USB gadget driver's (drivers/core/hakios.dwc3.c),
+  * which streams the log to a host. Called under the lock, interrupts off: it only copies the character.
+  */
+@@ -175,6 +284,7 @@
+ 	for (; *line != 0; line++) {
+ 		if (*line != '\r') {
+ 			loader_log_put_locked(*line);
++			loader_log_remember_locked(*line);
+ 		}
+ 	}
+ 	if (locked) {
+@@ -238,7 +348,7 @@
+ static void
+ loader_log_linearize(void)
+ {
+-	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
++	static const char note[] = "\n\n[... the log between the first 1 MB and the last 5 MB was dropped ...]\n\n";
+ 	uint32_t older = LOADER_LOG_RING - loader_log_ring_at, n = LOADER_LOG_HEAD;
+ 
+ 	if (loader_log_linear) {
+@@ -691,7 +801,9 @@
+ 		loader_log_hex(caller - vm_kernel_slide);
+ 		loader_log_puts(" ---\n");
+ 	}
+-	if (!loader_return_entered) {
++	if (!loader_return_entered && loader_log_msgbuf_live) {
++		loader_log_msgline_flush(false);       /* (patch 1514: the buffer is in the log already, as it was written) */
++	} else if (!loader_return_entered) {
+ 		loader_log_append_msgbuf();
+ 	}
+ 	if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&

@@ -1,0 +1,63 @@
+diff --git a/bsd/kern/kern_minimac.c b/bsd/kern/kern_minimac.c
+--- a/bsd/kern/kern_minimac.c
++++ b/bsd/kern/kern_minimac.c
+@@ -278,6 +278,49 @@
+ }
+ 
+ /* Which request numbers have been seen: one log line each, to learn what user space asks for. */
++/*
++ * Request 2, sandbox_check(): the argument is { u64 *result, u64 pid, char *operation, u64 filter type,
++ * u64 filter, u64 flags } (libsystem_sandbox's sandbox_check_common); *result nonzero means "denied", or,
++ * when no operation is named, "this process is sandboxed". Everything is allowed, so *result stays 0 --
++ * except for Messages' BlastDoor, which asks whether it is sandboxed and traps if not ("BlastDoor cannot run
++ * unsandboxed", BlastDoor/Sandbox.swift): to it the answer is yes. Without that no incoming SMS is shown.
++ */
++#define SANDBOX_SYSCALL_CHECK           2
++
++static int
++minisandbox_check(struct proc *p, user_addr_t arg)
++{
++	struct {
++		uint64_t result;
++		uint64_t pid;
++		uint64_t operation;
++		uint64_t filter_type;
++		uint64_t filter;
++		uint64_t flags;
++	} args;
++	uint64_t yes = 1;
++	char name[MAXCOMLEN + 1] = "";
++
++	if (copyin(arg, &args, sizeof(args)) != 0 || args.operation != 0 || args.result == 0) {
++		return 0;
++	}
++	if ((int)args.pid == proc_getpid(p)) {
++		strlcpy(name, p->p_comm, sizeof(name));
++	} else {
++		proc_t q = proc_find((int)args.pid);
++
++		if (q != PROC_NULL) {
++			strlcpy(name, q->p_comm, sizeof(name));
++			proc_rele(q);
++		}
++	}
++	if (strncmp(name, "MessagesBlastDo", 15) != 0) {
++		return 0;
++	}
++	(void)copyout(&yes, (user_addr_t)args.result, sizeof(yes));
++	return 0;
++}
++
+ static uint64_t minisandbox_seen;
+ 
+ static int
+@@ -291,6 +334,9 @@
+ 	if (call == SANDBOX_SYSCALL_CONTAINER_PATH) {
+ 		return minisandbox_container_path(arg);
+ 	}
++	if (call == SANDBOX_SYSCALL_CHECK) {
++		return minisandbox_check(p, arg);
++	}
+ 	return 0;
+ }
+ 
