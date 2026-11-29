@@ -954,7 +954,6 @@ struct platform {
 	uint64_t recovery_pmu;           /* Samsung: the PMU whose INFORM registers send a restart into recovery (recovery_after_reset) */
 	uint32_t pmu_swreset;            /* ... and its SWRESET register's offset: the restart itself (platform_restart), 0: none */
 	uint32_t pmu_swreset_value;      /* ... the value written there, 0: 1 (the 9810's); the 9820 takes 2 at +0x3A00 */
-	uint32_t pmu_swreset_value;      /* ... the value written there, 0: 1 (the Exynos 9810's); the 9820's is 2 */
 	uint64_t gic_redist_size;        /* the redistributors' region, where it is not 1 MB (GICv4 frames are 256 KB a core) */
 	const char *compatible;          /* told apart by this in the device tree's root "compatible" instead (platform_from_fdt) */
 	uint64_t exynos_wdt;             /* Samsung Exynos: the cluster watchdog armed for the run (exynos_wdt_start), 0: none */
@@ -1121,53 +1120,6 @@ static const struct platform platform_star2lte = {
 	.sibling_of = &platform_starlte,
 };
 
-/*
- * Samsung Galaxy S10 (SM-G973F, beyond1lte), Exynos 9820, under the exynos-woa Beyond1Lte UEFI (github.com/wu4nk/exynos-woa,
- * branch beyond1lte-port). Every value is a VERIFIED one of that port's firmware/Silicon/Exynos9820Pkg/Include/Platform/
- * Exynos9820.h (live device tree and TWRP root reads on this phone): a GIC-400 (distributor 0x10101000, CPU interface
- * 0x10102000), PSCI by SMC, the boot framebuffer at 0xCA000000 (1440 x 3040), the PMU at 0x15860000 with INFORM2/3 at
- * +0x808/+0x80C as on the 9810 but SWRESET at +0x3A00 with the value 2 (Samsung's exynos_reboot on the 9820), the
- * architected timer at 26 MHz.
- * Cores: two MPIDR clusters, 6 + 2: cpu@0000-0005 (four Cortex-A55s, then two Cortex-A75s) and cpu@0100-0101 (the two
- * Exynos M4s). The M4s implement less of ARMv8.2 than the A55/A75 (no LRCPC; notes/beyond1-port.md, Round 4): a kernel
- * started on an A55 must not run on them, so the defaults (devices/beyond1lte) use cores 1-5 only, core 0 staying the
- * loader's, which serves the UFS block service (ufs=2) through UEFI's BlockIo.
- * The UEFI publishes the CP's reservations (modem_if from 0xF0000000) as RAM (its BEYOND0LTE_PUBLISH_CP_RDX: read and
- * written from EL1 without a fault), so the payload's place, PAYLOAD_BASE, is ordinary memory there; debug_snapshot
- * (0xFD900000 up to 4 GiB) and secure_camera stay the firmware's.
- * No cluster watchdog is armed (that UEFI arms none for an interactive run, v0.2.3). Written, not yet run on the phone.
- */
-static const struct platform platform_beyond1lte = {
-	.name = "beyond1lte", .io_base = 0x10000000, .io_size = 0x10000000,
-	.gic_dist = 0x10101000, .gic_cpu = 0x10102000, .uart = 0,
-	.cores = 8, .core_mpidr = (const uint32_t[]){ 0x000, 0x001, 0x002, 0x003, 0x004, 0x005, 0x100, 0x101 },
-	.small_cores = 0x0f, .timer_hz = 26000000, .fb_base = 0xCA000000,
-	.log_other_cpu = 1, .recovery_pmu = 0x15860000, .pmu_swreset = 0x3A00, .pmu_swreset_value = 2,
-	.affinity_unreliable = 1,
-	/*
-	 * Samsung's pstore on this board (the S10's own device tree, debug-snapshot's log_pstore: 0xEB308000 + 32 KB), split as
-	 * on the S9: the first half ramoops' dmesg record (the kernel's log from its start), the second the pmsg zone (the end
-	 * of the loader's): after the return to TWRP, /sys/fs/pstore, if TWRP's kernel reads it there. The UEFI publishes this
-	 * as RAM (bank2), so it is a keep-out as well.
-	 */
-	.ram_log = 0xEB30C000, .ram_log_size = 0x4000, .ram_dump = 0xEB308000, .ram_dump_size = 0x4000,
-	.keep_out = {
-		{ 0xEB308000, 0x00008000, "log_pstore" },
-		{ 0x80000000, 0x00200000, "sec_debug_magic, kaslr" },
-		{ 0x87000000, 0x00200000, "el2_code (uH)" },
-		{ 0x96000000, 0x02200000, "secure_camera" },
-		{ 0xC0000000, 0x00080000, "seclog_mem" },
-		{ 0xCA000000, 0x01200000, "boot framebuffer" },
-		{ 0xD0000000, 0x09801000, "modem_spare .. s5100_msi" },
-		{ 0xFD900000, 0x02700000, "debug_snapshot .. 4 GiB" },
-	},
-	/*
-	 * The data volume (/private/var kept between runs, ufs_write=1 var_hfs=ufs_hakios_data): the end of hakios (sda46),
-	 * past iOS's system image, from block 622592 (2.375 GiB) -- no partition of Android's or Windows' is ever written.
-	 */
-	.data_part = "hakios", .data_first = 622592,
-};
-
 static const struct platform platform_crownlte = {
 	.name = "crownlte", .io_base = 0x10000000, .io_size = 0x10000000,
 	.gic_dist = 0x10101000, .gic_cpu = 0x10102000, .uart = 0,
@@ -1203,9 +1155,9 @@ static const struct platform platform_crownlte = {
 static const struct platform platform_beyond1lte = {
 	.name = "beyond1lte", .io_base = 0x10000000, .io_size = 0x10000000,
 	.gic_dist = 0x10101000, .gic_cpu = 0x10102000, .uart = 0,
-	.cores = 6, .core_mpidr = (const uint32_t[]){ 0x000, 0x001, 0x002, 0x003, 0x004, 0x005 },
+	.cores = 8, .core_mpidr = (const uint32_t[]){ 0x000, 0x001, 0x002, 0x003, 0x004, 0x005, 0x100, 0x101 },
 	.small_cores = 0x0f, .timer_hz = 26000000, .fb_base = 0xCA000000,
-	.recovery_pmu = 0x15860000, .pmu_swreset = 0x3A00, .pmu_swreset_value = 2,
+	.log_other_cpu = 1, .recovery_pmu = 0x15860000, .pmu_swreset = 0x3A00, .pmu_swreset_value = 2,
 	.affinity_unreliable = 1,
 	/*
 	 * Samsung's pstore on this board: reserved-memory/debug_snapshot/log_pstore = 0xEB308000 + 32 KiB in the S10's own
@@ -1232,6 +1184,11 @@ static const struct platform platform_beyond1lte = {
 		{ 0x880000000ULL, 0x0AD00000, "sec_rdx_bootdev" },
 		{ 0x9FD800000ULL, 0x02800000, "el2_earlymem" },
 	},
+	/*
+	 * The data volume (/private/var kept between runs, ufs_write=1 var_hfs=ufs_hakios_data): the end of hakios (sda46),
+	 * past iOS's system image, from block 622592 (2.375 GiB) -- no partition of Android's or Windows' is ever written.
+	 */
+	.data_part = "hakios", .data_first = 622592,
 };
 
 static const struct platform platform_frankel = {
@@ -2237,11 +2194,13 @@ struct qcom_battery_status {
 	uint32_t rest[26];
 };
 
+static int addr_mapped(uint64_t addr);
+static uint64_t read_esp_file(const char16 *path, uint64_t to, uint64_t max);
+
 static struct loader_battery charger_shared __attribute__((aligned(0x2000))) = {
 	.magic = LOADER_BATTERY_MAGIC,
 	.version = LOADER_BATTERY_VERSION,
 	.size = sizeof(struct loader_battery),
-static int addr_mapped(uint64_t addr);
 	.soc_percent = -1,
 	.voltage_mv = -1,
 	.current_ma = 0,
@@ -3679,86 +3638,6 @@ live_log_to_ram(const struct kernel_live *live, uint64_t slide, uint64_t seconds
 	write_ram_dump((const char *)(uintptr_t)(live->log + slide), len < live->log_head || live->log_head == 0 ? len :
 	    live->log_head);
 	(void)seconds;
-}
-
-/*
- * The mailbox of a core the firmware has parked (ACPI Multiprocessor Parking Protocol), from the MADT it published:
- * the GICC entry whose MPIDR is this one, with a parking protocol version and a ParkedAddress. Only a mailbox that
- * translates, whose core has left its alive mark (the exynos-woa stub's 0x5A5ABEEF at +0xFE0) and that nobody has
- * released yet (JumpAddress 0) is returned; 0 otherwise, and the caller uses PSCI as before.
- */
-#define PARK_MB_MARK   0xFE0
-#define PARK_MB_MPIDR  0xFF0
-
-static uint64_t
-rd_le(const uint8_t *p, int n)
-{
-	uint64_t v = 0;
-
-	for (int i = n - 1; i >= 0; i--) {
-		v = v << 8 | p[i];
-	}
-	return v;
-}
-
-static uint64_t
-parked_mailbox(uint64_t mpidr)
-{
-	static const efi_guid acpi20 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
-
-	for (uint64_t i = 0; ST->tables != NULL && i < ST->nr_tables && i < 64; i++) {
-		const uint8_t *rsdp = ST->tables[i].table, *xsdt;
-		uint64_t xlen;
-
-		if (!guid_eq(&ST->tables[i].guid, &acpi20) || rsdp == NULL || !addr_mapped((uint64_t)(uintptr_t)rsdp) ||
-		    rd_le(rsdp, 8) != 0x2052545020445352ULL /* "RSD PTR " */ || rsdp[15] < 2) {
-			continue;
-		}
-		xsdt = (const uint8_t *)(uintptr_t)rd_le(rsdp + 24, 8);
-		if (xsdt == NULL || !addr_mapped((uint64_t)(uintptr_t)xsdt) || rd_le(xsdt, 4) != 0x54445358 /* "XSDT" */) {
-			continue;
-		}
-		xlen = rd_le(xsdt + 4, 4);
-		for (uint64_t e = 36; e + 8 <= xlen && e < 36 + 8 * 64; e += 8) {
-			const uint8_t *madt = (const uint8_t *)(uintptr_t)rd_le(xsdt + e, 8);
-			uint64_t mlen;
-
-			if (madt == NULL || !addr_mapped((uint64_t)(uintptr_t)madt) || rd_le(madt, 4) != 0x43495041 /* "APIC" */) {
-				continue;
-			}
-			mlen = rd_le(madt + 4, 4);
-			for (uint64_t o = 44; o + 2 <= mlen && mlen < 0x10000;) {
-				const uint8_t *s = madt + o;
-				uint64_t mb;
-
-				if (s[1] < 2) {
-					break;
-				}
-				/* GICC (type 0x0B): +12 flags, +16 parking protocol version, +24 ParkedAddress, +68 MPIDR */
-				if (s[0] == 0x0B && s[1] >= 76 && (rd_le(s + 68, 8) & 0xFF00FFFFFFULL) == mpidr &&
-				    (rd_le(s + 12, 4) & 1) != 0 && rd_le(s + 16, 4) != 0 && (mb = rd_le(s + 24, 8)) != 0) {
-					if (!addr_mapped(mb) || !addr_mapped(mb + PARK_MB_MARK)) {
-						print("core %x: parked at %x, which is not mapped here\n", mpidr, mb);
-						return 0;
-					}
-					/* that core writes with its MMU off, straight to memory: drop any older copy cached here */
-					__asm__ volatile ("dc civac, %0\n dc civac, %1\n dc civac, %2\n dsb sy" ::
-					    "r"(mb), "r"(mb + PARK_MB_MARK), "r"(mb + PARK_MB_MPIDR) : "memory");
-					if (*(volatile uint32_t *)(uintptr_t)(mb + PARK_MB_MARK) != 0x5A5ABEEFu) {
-						print("core %x: parked at %x without its alive mark\n", mpidr, mb);
-						return 0;
-					}
-					if (*(volatile uint64_t *)(uintptr_t)(mb + 8) != 0) {
-						print("core %x: mailbox %x already released\n", mpidr, mb);
-						return 0;
-					}
-					return mb;
-				}
-				o += s[1];
-			}
-		}
-	}
-	return 0;
 }
 
 /*

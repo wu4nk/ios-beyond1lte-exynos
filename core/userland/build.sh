@@ -335,12 +335,6 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			  echo "build.sh: no ldid: hangwatch is unsigned and gets no task ports"; }
 		# the kernel's log kept on /private/var every 10 s, read from TWRP after any reset (src/klogd.c; install-twrp.sh klog)
 		$DYN -o obj/klogd src/klogd.c
-		# /private/var kept from filling up: the oldest unified-log files and caches removed under 150 MB free (src/var_janitor.c; rc.jobs.s10)
-		$DYN -o obj/var_janitor src/var_janitor.c -framework CoreFoundation
-		# where SpringBoard's and backboardd's main threads are stuck when the screen stops answering (src/hangwatch.c; rc.jobs.s10)
-		$DYN -o obj/hangwatch src/hangwatch.c &&
-			{ ${LDID:-ldid} -Ssrc/hangwatch.entitlements obj/hangwatch 2>/dev/null ||
-			  echo "build.sh: no ldid: hangwatch is unsigned and gets no task ports"; }
 		# the kernel's log kept on /private/var every 10 s, read from TWRP after any reset (src/klogd.c; install-twrp.sh klog)
 		$DYN -o obj/klogd src/klogd.c
 		# the wallpaper's second chance on a phone too slow for launchd's 5 s check-in (src/poster_retry.c; rc.jobs)

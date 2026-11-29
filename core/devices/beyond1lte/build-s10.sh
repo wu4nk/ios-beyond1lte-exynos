@@ -111,9 +111,12 @@ echo "$VER" > "$OUT/esp/EFI/hakios/kernel.ver"
 [ -f "$OUT/data/userdata.txt" ] || python3 tools/mkdatavol.py --tail 163840 "$OUT/data" >/dev/null
 cp devices/beyond1lte/install-twrp.sh "$OUT/install-twrp.sh"
 chmod +x "$OUT/install-twrp.sh"
+# the partitioning's tools (install-twrp.sh prep, done once on this phone): only where they are (static aarch64 builds,
+# not in the repository; esp, system, data and klog do not need them)
 mkdir -p "$OUT/tools"
-cp devices/beyond1lte/tools/bin/hakios-gpt devices/beyond1lte/tools/bin/ntfsresize "$OUT/tools/"
-chmod +x "$OUT"/tools/*
-( cd "$OUT" && sha256sum esp/EFI/hakios/* tools/* $( [ -f system.apfs ] && echo system.apfs ) > SHA256SUMS )
+for t in hakios-gpt ntfsresize; do
+	[ -f "devices/beyond1lte/tools/bin/$t" ] && install -m 0755 "devices/beyond1lte/tools/bin/$t" "$OUT/tools/"
+done
+( cd "$OUT" && sha256sum esp/EFI/hakios/* $(ls tools/* 2>/dev/null) $( [ -f system.apfs ] && echo system.apfs ) > SHA256SUMS )
 echo "build-s10.sh: $OUT ready (kernel $VER; args: $ARGS; run $SECS s)"
 echo "build-s10.sh: next: (TWRP, slot B) install-twrp.sh esp; the UEFI v0.3.0+ goes in boot (sda14), never boot_b (Android's, kept by the Slot Switcher)"
