@@ -60,7 +60,6 @@
  * (Silicium's starlte.dts: pcie0@116A0000, wlan, cfg_wlanen, wlan_host_wake, pcie0_clkreq, pcie0_perst, pcie_wake).
  */
 #include <kern/clock.h>
-#include <kern/misc_protos.h>
 #include <machine/machine_routines.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
