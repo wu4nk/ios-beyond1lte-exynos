@@ -30,6 +30,9 @@
 
 #include "MiniIOSurface.h"
 
+extern "C" int hakios_fb_panel_buffer(unsigned index, uint64_t * phys, uint32_t * width, uint32_t * height,
+    uint32_t * rowbytes);
+
 static_assert(sizeof(struct minisurf_plane) == 0x80, "plane layout");
 static_assert(sizeof(struct minisurf_result) == 0x68, "result layout");
 static_assert(offsetof(struct minisurf_shared, attachments) == 0x30, "shared layout");
@@ -338,7 +341,9 @@ MiniIOSurface::free(void)
 		/* (the display holds a surface it shows: nobody scans this memory out any more) */
 		OSSafeReleaseNULL(scanMap);
 		OSSafeReleaseNULL(scan);
-		hakios_scanout_uncarve(scanPhys);
+		if (!panel) {
+			hakios_scanout_uncarve(scanPhys);
+		}
 		scanPhys = 0;
 	}
 	if (client != NULL) {
@@ -686,7 +691,37 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 
-	if (wrapped == NULL && scanoutWanted(width, height, format, bpe, ew, eh, planeCount, bpr, offset)) {
+	/*
+	 * HakiOS gpu_panel=1 (patch 1516): "HakiosPanel" asked for, a surface of the panel's own size and rows: its memory is the
+	 * framebuffer the display controller scans out (MiniIOMobileFramebuffer's hakios_fb_panel()). The GPU draws the frame
+	 * into it, scaled; the display's driver then copies nothing (MiniIOMobileFramebuffer.cpp, gpu_panel).
+	 */
+	if (wrapped == NULL && props->getObject("HakiosPanel") != NULL) {
+		uint64_t phys = 0;
+		uint32_t pw = 0, ph = 0, prb = 0;
+		unsigned index = dictNumber(props, "HakiosPanel", 0);  /* (which of the scan-out's buffers) */
+
+		if (hakios_fb_panel_buffer(index, &phys, &pw, &ph, &prb) == 0 && width == pw && height == ph && bpr == prb && bpe == 4 &&
+		    planeCount == 0 && offset == 0 && alloc >= (uint64_t) prb * ph) {
+			s->scan = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) phys, alloc, kIODirectionInOut);
+			s->scanMap = s->scan != NULL ? s->scan->createMappingInTask(kernel_task, 0, kIOMapAnywhere |
+			    kIOMapWriteCombineCache) : NULL;
+			if (s->scanMap == NULL) {
+				OSSafeReleaseNULL(s->scan);
+			} else {
+				s->scanPhys = phys;
+				s->panel = true;
+				IOLog("MiniIOSurface: gpu_panel: the panel's buffer %u (%ux%u, %u bytes a row, %#llx) as a surface\n", index,
+				    pw, ph, prb, phys);
+			}
+		} else {
+			IOLog("MiniIOSurface: gpu_panel: a panel surface %ux%u (%u bytes a row) asked for, not the panel's %ux%u (%u): "
+			    "refused\n", width, height, bpr, pw, ph, prb);
+			s->release();
+			return NULL;
+		}
+	}
+	if (wrapped == NULL && !s->panel && scanoutWanted(width, height, format, bpe, ew, eh, planeCount, bpr, offset)) {
 		uint64_t phys = 0;
 
 		if (hakios_scanout_carve(alloc, &phys) == 0) {

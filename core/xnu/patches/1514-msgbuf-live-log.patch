@@ -1,0 +1,27 @@
+diff --git a/bsd/kern/subr_log.c b/bsd/kern/subr_log.c
+--- a/bsd/kern/subr_log.c
++++ b/bsd/kern/subr_log.c
+@@ -100,6 +100,8 @@
+ #include <kern/task.h>
+ #include <kern/locks.h>
+ 
++extern void loader_log_putc(char c);   /* HakiOS (patch 1514) */
++
+ extern void logwakeup(struct msgbuf *);
+ extern void oslogwakeup(void);
+ extern bool os_log_disabled(void);
+@@ -569,6 +571,14 @@
+ void
+ log_putc_locked(struct msgbuf *mbp, char c)
+ {
++	/*
++	 * HakiOS (patch 1514): what the kernel's message buffer gets (printf, IOLog, the kernel's os_log) also into the
++	 * loader's log as it is written, which the loader puts on the ESP every few seconds (\EFI\hakios\loader.log): not
++	 * only at the run's end (osfmk/arm64/loader_return.c, which then does not append the buffer a second time).
++	 */
++	if (mbp == msgbufp) {
++		loader_log_putc(c);
++	}
+ 	mbp->msg_bufc[mbp->msg_bufx++] = c;
+ 	if (mbp->msg_bufx >= mbp->msg_size) {
+ 		mbp->msg_bufx = 0;

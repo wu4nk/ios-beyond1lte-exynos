@@ -1,0 +1,53 @@
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -863,12 +863,36 @@
+ 	loader_return();
+ }
+ 
++/*
++ * The Galaxy S10 (b1v134): the timed run ended under the user's finger -- the screen froze mid-swipe and the phone
++ * went to TWRP with nobody knowing why. The touch driver stamps loader_touch_last at each event; while the screen was
++ * touched in the last LOADER_RETURN_IDLE_S seconds the return waits, LOADER_RETURN_IDLE_S at a time, LOADER_RETURN_MORE_S
++ * in all. Settings > Shut Down still ends the run at once.
++ */
++#define LOADER_RETURN_IDLE_S    30
++#define LOADER_RETURN_MORE_S    1200
++
++uint64_t loader_touch_last;
++static thread_call_t loader_return_call;
++
+ static void
+ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+ 	static const char banner[] = "\n--- loader_return_after expired ---\n";
++	static uint32_t waited;
+ 	uint32_t cpu = 0, as_panic = 0;
+-
++	uint64_t now = mach_absolute_time(), idle_abs, deadline;
++	uint64_t last = __atomic_load_n(&loader_touch_last, __ATOMIC_ACQUIRE);
++
++	nanoseconds_to_absolutetime((uint64_t)LOADER_RETURN_IDLE_S * NSEC_PER_SEC, &idle_abs);
++	if (last != 0 && now - last < idle_abs && waited < LOADER_RETURN_MORE_S) {
++		waited += LOADER_RETURN_IDLE_S;
++		printf("loader_return_after: the screen is in use: back to the loader in %u s at the earliest (%u s waited)\n",
++		    LOADER_RETURN_IDLE_S, waited);
++		clock_interval_to_deadline(LOADER_RETURN_IDLE_S, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(loader_return_call, deadline);
++		return;
++	}
+ 	for (const char *c = banner; *c; c++) {
+ 		loader_log_putc(*c);
+ 	}
+@@ -899,9 +923,9 @@
+ 	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
+ 		return;
+ 	}
+-	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
++	loader_return_call = thread_call_allocate(loader_return_timer, NULL);
+ 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+-	thread_call_enter_delayed(call, deadline);
++	thread_call_enter_delayed(loader_return_call, deadline);
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
+ 

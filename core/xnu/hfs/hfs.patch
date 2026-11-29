@@ -40,6 +40,36 @@
  	return (0);
  }
  
+--- a/bsd/hfs/hfs_vnops.c
++++ b/bsd/hfs/hfs_vnops.c
+@@ -4130,6 +4130,27 @@
+ 		struct cat_desc todir_desc;
+ 
+ 		/*
++		 * hakios: who removes a big file it still has open. On the Galaxy S10 /private/var is 640 MiB and such files
++		 * (8 to 16 MB each, held by SpringBoard and mapped by backboardd) filled it in one run; their names are gone
++		 * by the time anyone can look, so they are said here, the first 128 of a boot that are 1 MB or more.
++		 */
++		{
++			static int said;
++			off_t bytes = isdir == 0 && cp->c_datafork ? (off_t)cp->c_datafork->ff_blocks * hfsmp->blockSize : 0;
++
++			if (dataforkbusy && bytes >= (1 << 20) && said < 128) {
++				char who[32];
++
++				said++;
++				proc_selfname(who, sizeof(who));
++				printf("hfs: %s[%d] removed %s/%.*s, still open: %lld KB (size %lld) kept until closed\n", who,
++				    proc_selfpid(), dcp->c_desc.cd_nameptr ? (const char *)dcp->c_desc.cd_nameptr : "?",
++				    (int)cnp->cn_namelen, cnp->cn_nameptr, (long long)(bytes >> 10),
++				    (long long)cp->c_datafork->ff_size);
++			}
++		}
++
++		/*
+ 		 * Orphan this file or directory (move to hidden directory).
+ 		 * Again, we need to take care that we treat directories as directories,
+ 		 * and files as files.  Because directories with attributes can be passed in
 --- a/bsd/hfs/kext-config.h
 +++ b/bsd/hfs/kext-config.h
 @@ -1,55 +1,16 @@

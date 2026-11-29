@@ -1,13 +1,15 @@
 diff --git a/bsd/dev/hakios.audio.c b/bsd/dev/hakios.audio.c
+index de97d92..77b49c4 100644
 --- a/bsd/dev/hakios.audio.c
 +++ b/bsd/dev/hakios.audio.c
-@@ -354,5 +354,9 @@
+@@ -347,6 +347,10 @@ hakios_audio_init(void)
+ 	report_call = thread_call_allocate(audio_report, NULL);
+ 	audio_recording_init();
+ 	hakios_virtio_sound_init();
++	{
++		extern void hakios_scsnd_init(void);
++		hakios_scsnd_init();    /* scsnd.addr=: the Scion app plays it (bsd/dev/hakios.scsnd.c) */
++	}
  	hakios_speaker_init();
  	hakios_haptic_init();
  	hakios_torch_init();
-+	{
-+		extern void hakios_sccam_torch_init(void);
-+		hakios_sccam_torch_init();      /* sccam.addr=: the phone's torch, by the Scion app (bsd/dev/hakios.sccam_torch.c) */
-+	}
- 	hakios_camera_init();
- }

@@ -52,7 +52,15 @@ done
 NPATCHES=0
 for p in "$HERE"/patches/*.patch; do
 	[ -e "$p" ] || continue
-	git apply --whitespace=nowarn "$p" || { echo "apply.sh: $(basename "$p") does not apply" >&2; false; }
+	if ! git apply --whitespace=nowarn "$p" 2>/dev/null; then
+		# beyond1lte port: the published snapshot already carries some of these in drivers/; skip those
+		if git apply --reverse --check --whitespace=nowarn "$p" 2>/dev/null; then
+			echo "apply.sh: $(basename "$p") already in the drivers, skipped" >&2; continue
+		fi
+		# drivers/ moved on since the patch was cut: offsets differ, apply with fuzz
+		patch -p1 -F3 -s --no-backup-if-mismatch < "$p" || { echo "apply.sh: $(basename "$p") does not apply" >&2; false; }
+		echo "apply.sh: $(basename "$p") applied with fuzz" >&2
+	fi
 	NPATCHES=$((NPATCHES + 1))
 done
 # which of them are built is the configuration's (drivers/*/conf, CONFIG_HAKIOS_*): put into the tree as XNU reads it.

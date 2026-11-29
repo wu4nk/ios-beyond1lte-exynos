@@ -1,0 +1,88 @@
+diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
+--- a/osfmk/arm64/psci_smp.c
++++ b/osfmk/arm64/psci_smp.c
+@@ -406,6 +406,67 @@
+ 	return ns / 1000;
+ }
+ 
++/*
++ * HakiOS (patch 1513): a core the firmware has parked instead of leaving it to PSCI (the exynos-woa UEFI of the Galaxy
++ * S10: the ACPI parking protocol, a stub polling a 4 KB mailbox with its MMU off; PSCI's AFFINITY_INFO says -1 and its
++ * CPU_ON does nothing). The loader names that mailbox in the core's device tree node ("park-mailbox"); 0 for any other.
++ */
++#define PSCI_SMP_PARK_JUMP      0x008   /* JumpAddress: the entry, physical; the stub clears it and branches there */
++#define PSCI_SMP_PARK_MARK      0xFE0   /* 0x5A5ABEEF: the stub is alive and polling */
++#define PSCI_SMP_PARK_ALIVE     0x5A5ABEEFu
++
++static uint64_t
++psci_smp_park_mailbox(uint32_t phys_id)
++{
++	DTEntry cpus, child;
++	OpaqueDTEntryIterator iter;
++	void const *prop;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/cpus", &cpus) != kSuccess || SecureDTInitEntryIterator(cpus, &iter) != kSuccess) {
++		return 0;
++	}
++	while (SecureDTIterateEntries(&iter, &child) == kSuccess) {
++		if (SecureDTGetProperty(child, "reg", &prop, &size) != kSuccess || size < 4 ||
++		    (*(uint32_t const *)prop & 0xffff) != (phys_id & 0xffff)) {
++			continue;
++		}
++		if (SecureDTGetProperty(child, "park-mailbox", &prop, &size) == kSuccess && size == 8) {
++			return *(uint64_t const *)prop;
++		}
++		return 0;
++	}
++	return 0;
++}
++
++/* Release a parked core into the kernel: its entry into JumpAddress. 0, or a PSCI-style error. */
++static int64_t
++psci_smp_park_release(int cpu, uint64_t mailbox, uint64_t entry)
++{
++	vm_offset_t page = ml_io_map(mailbox & ~(uint64_t)PAGE_MASK, PAGE_SIZE);
++	volatile uint8_t *mb;
++	uint32_t mark;
++	uint64_t jump;
++
++	if (page == 0) {
++		psci_smp_step("psci: cpu %d: its mailbox 0x%llx does not map\n", cpu, mailbox);
++		return -1;
++	}
++	mb = (volatile uint8_t *)(page + (mailbox & PAGE_MASK));
++	mark = *(volatile uint32_t *)(mb + PSCI_SMP_PARK_MARK);
++	jump = *(volatile uint64_t *)(mb + PSCI_SMP_PARK_JUMP);
++	if (mark != PSCI_SMP_PARK_ALIVE || jump != 0) {
++		/* (a core that was released once, by this kernel or an earlier one, is not parked any more) */
++		psci_smp_step("psci: cpu %d: mailbox 0x%llx: mark 0x%x, jump 0x%llx: not parked\n", cpu, mailbox, mark, jump);
++		return -4;      /* ALREADY_ON */
++	}
++	*(volatile uint64_t *)(mb + PSCI_SMP_PARK_JUMP) = entry;
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_sev();
++	psci_smp_step("psci: cpu %d: released through its mailbox 0x%llx\n", cpu, mailbox);
++	return 0;
++}
++
+ kern_return_t
+ psci_smp_start_cpu(int cpu)
+ {
+@@ -415,6 +476,7 @@
+ 	uint64_t now, deadline, t0 = mach_absolute_time(), t1;
+ 	uint32_t seen = 0;
+ 	int64_t status;
++	uint64_t park = psci_smp_park_mailbox(phys_id);
+ 
+ 	if (hakios_psci_cpu_on_prepare(cpu, phys_id) != 0) {
+ 		psci_smp_step("psci: cpu %d (MPIDR 0x%x) is not started: its preparation says no\n", cpu, phys_id);
+@@ -455,7 +517,7 @@
+ 		}
+ 	}
+ 	psci_smp_diag_before(cpu, phys_id);
+-	status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
++	status = park != 0 ? psci_smp_park_release(cpu, park, entry) : psci_call(PSCI_CPU_ON, phys_id, entry, 0);
+ 	if (hakios_m3_park) {
+ 		volatile uint64_t *slot = (volatile uint64_t *)ml_io_map(0xFDA10000 + 32 * ((phys_id >> 8) & 0xf), 0x1000);
+ 

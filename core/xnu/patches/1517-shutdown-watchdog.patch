@@ -1,0 +1,29 @@
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -189,6 +189,12 @@
+ 		}
+ 		return EBUSY;
+ 	}
++	{
++		/* HakiOS: back to the loader if this shutdown has not ended in 20 s (bsd/dev/hakios.platform.c) */
++		extern void hakios_shutdown_watchdog(int);
++
++		hakios_shutdown_watchdog(howto);
++	}
+ 
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+@@ -272,6 +278,12 @@
+ 			vfs_unmountall(TRUE);
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
++		{
++			/* HakiOS: the writable volumes are unmounted: the rest of the shutdown gets 3 s more (hakios.platform.c) */
++			extern void hakios_shutdown_data_safe(void);
++
++			hakios_shutdown_data_safe();
++		}
+ 
+ 		IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationTerminateDEXTs);
+ 

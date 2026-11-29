@@ -725,6 +725,9 @@ CONFIG_GPU=y
 # read by hakios.mali.c (kernel)
 # CONFIG_MALI_NAP_US is not set
 
+# how long a GPU job is polled for, every 2 us, before naps (50-2000; 200, 600 on the Galaxy S10)
+# CONFIG_MALI_SPIN_US is not set
+
 # PLL_G3D left as the boot left it (the step stops if it does not run)
 # CONFIG_MALI_PLL is not set
 

@@ -64,8 +64,25 @@ user_exception_trace(exception_type_t exception, mach_exception_data_t code, mac
 	task_t task;
 	struct proc *proc;
 
-	if (!user_exception_trace_enabled || thread != current_thread()) {
+	if (thread != current_thread()) {
 		return;
+	}
+	if (!user_exception_trace_enabled) {
+		/*
+		 * without systrace: Messages' BlastDoor (it traps on every SMS in, b1v119) and SpringBoard (b1v137: its
+		 * SIGSEGV loop from b1v135 on left no crash report), a few times each
+		 */
+		static uint32_t blastdoor_said, springboard_said;
+		struct proc *p = get_bsdtask_info(get_threadtask(thread));
+		const char *name = p ? proc_name_address(p) : NULL;
+
+		if (name != NULL && strcmp(name, "SpringBoard") == 0 && springboard_said < 6) {
+			springboard_said++;
+		} else if (name == NULL || strncmp(name, "MessagesBlastDo", 15) != 0 || blastdoor_said >= 4) {
+			return;
+		} else {
+			blastdoor_said++;
+		}
 	}
 	if (exception != EXC_BAD_ACCESS && exception != EXC_BAD_INSTRUCTION && exception != EXC_ARITHMETIC &&
 	    exception != EXC_BREAKPOINT && exception != EXC_GUARD) {

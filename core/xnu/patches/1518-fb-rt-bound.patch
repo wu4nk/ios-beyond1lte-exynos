@@ -1,0 +1,31 @@
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -645,6 +645,7 @@
+ void loader_log_line(const char * line);
+ void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ vm_offset_t ml_vtophys(vm_offset_t vaddr);
++kern_return_t thread_set_mode_and_absolute_pri(thread_t thread, integer_t policy, integer_t priority); /* policy_internal.h */
+ }
+ 
+ static void scanSay(const char * format, ...) __printflike(1, 2);
+@@ -2044,6 +2045,19 @@
+ 		return;
+ 	}
+ 	fRTThread = thread;
++	/*
++	 * With fb_cpu the thread is bound to a processor, and XNU binds no real-time thread (thread_bind_internal():
++	 * "assert(thread->sched_pri < BASEPRI_RTQUEUES)", rdar 15102234 -- the S10's b1v069 panicked so at its first swap).
++	 * Then the highest a user thread may have, fixed (round robin: no decay with the processor time it takes), on its
++	 * processor: above every application's thread (the UI's 47), below the kernel's own.
++	 */
++	if (gRenderCpu >= 0) {
++		kr = thread_set_mode_and_absolute_pri(thread, 2 /* POLICY_RR */, 63 /* MAXPRI_USER */);
++		proc_selfname(name, sizeof(name));
++		scanSay("MiniIOMobileFramebuffer: fb_rt: %s[%d] thread %#llx given a fixed priority, 63 asked (bound by fb_cpu, "
++		    "so not real-time): %d\n", name, proc_selfpid(), thread_tid(thread), kr);
++		return;
++	}
+ 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+ 	nanoseconds_to_absolutetime((uint64_t) (gRenderRTMicros >= 500 && gRenderRTMicros <= 15000 ? gRenderRTMicros : 8000) *
+ 	    NSEC_PER_USEC, &work);

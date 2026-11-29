@@ -1,0 +1,22 @@
+diff --git a/iokit/Kernel/GenericARMPE.cpp b/iokit/Kernel/GenericARMPE.cpp
+--- a/iokit/Kernel/GenericARMPE.cpp
++++ b/iokit/Kernel/GenericARMPE.cpp
+@@ -265,7 +265,18 @@
+ 		 */
+ 		uint32_t later = 28;
+ 		static thread_call_t later_call;
++		char platform[32] = "";
+ 
++		/*
++		 * HakiOS (patch 1519): the Galaxy S10 (loader_platform=beyond1lte): at once. Its slower cores are the A55s, and
++		 * the GPU's jobs run on one of them (hakios.mali.c mali_worker(), bound to logical cpu 1): with them 28 s late
++		 * the first frame came at 33 s, then nothing was drawn until 52.5 s -- the jobs queued for a processor that was
++		 * not running yet ("the GPU is not done with surface 3 after 500 ms"), the screen black, the lock screen back
++		 * as after a respring.
++		 */
++		if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) && strcmp(platform, "beyond1lte") == 0) {
++			later = 0;
++		}
+ 		PE_parse_boot_argn("small_cores_after", &later, sizeof(later));
+ 		cpus[master_cpu]->run();
+ 		for (unsigned int number = 0; number < MAX_CPUS; number++) {

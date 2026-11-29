@@ -39,8 +39,53 @@
 #include <vm/vm_map.h>
 #include <security/mac_framework.h>
 #include <security/mac_policy.h>
+#include <pexpert/pexpert.h>
 
 void minimac_policy_init(void);
+int minimac_security_level(void);
+
+/*
+ * boot-arg security=full|bringup|off (default bringup): how much of what these stand-ins and
+ * the kernel's own code-signing checks can enforce is enforced. See avf/README.md.
+ *
+ *   off      AMFI: every signature accepted, ad hoc ones as platform binaries, dyld may do
+ *            anything (DYLD_* variables, inserted libraries) for anyone, "not enforcing" when
+ *            asked; Sandbox: everything allowed, every privilege granted to everyone; no
+ *            code-signing enforcement, not even of the dyld shared cache.
+ *   bringup  as HakiOS has always run: as off, but privileges only by entitlement (the table
+ *            below) and the kernel's default code-signing checks (the shared cache's).
+ *   full     as bringup, and: code-signing enforcement for every process (code pages are
+ *            checked against their signature; unsigned code is killed), dyld's freedoms only
+ *            for platform binaries, and AMFI says "enforcing" when asked.
+ *
+ * None of this is iOS's security model: there is no trust cache, no Sandbox profile is
+ * evaluated, and an ad hoc signature counts as Apple's.
+ */
+#define MINIMAC_SECURITY_OFF      0
+#define MINIMAC_SECURITY_BRINGUP  1
+#define MINIMAC_SECURITY_FULL     2
+
+static int minimac_level = -1;
+
+int
+minimac_security_level(void)
+{
+	char value[16];
+
+	if (minimac_level < 0) {
+		minimac_level = MINIMAC_SECURITY_BRINGUP;
+		if (PE_parse_boot_arg_str("security", value, sizeof(value))) {
+			if (strcmp(value, "off") == 0) {
+				minimac_level = MINIMAC_SECURITY_OFF;
+			} else if (strcmp(value, "full") == 0) {
+				minimac_level = MINIMAC_SECURITY_FULL;
+			} else if (strcmp(value, "bringup") != 0) {
+				printf("security: unknown level \"%s\", using bringup\n", value);
+			}
+		}
+	}
+	return minimac_level;
+}
 
 static int
 miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
@@ -87,7 +132,7 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
 #define AMFI_BOOTARG_STATE_NOT_ENFORCING 0x86ULL
 
 static int
-miniamfi_policy_syscall(__unused struct proc *p, int call, user_addr_t arg)
+miniamfi_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
 	struct {
 		uint64_t input_flags;
@@ -98,7 +143,15 @@ miniamfi_policy_syscall(__unused struct proc *p, int call, user_addr_t arg)
 	int error;
 
 	if (call == AMFI_SYSCALL_QUERY_BOOTARG_STATE) {
+		if (minimac_security_level() == MINIMAC_SECURITY_FULL) {
+			state = 0;              /* enforcing (ExtensionKit then wants AMFI's service, which is not here) */
+		}
 		return copyout(&state, arg, sizeof(state));
+	}
+	/* full: the DYLD_* variables and inserted libraries only for platform binaries */
+	if (minimac_security_level() == MINIMAC_SECURITY_FULL && p != NULL &&
+	    (proc_getcsflags(p) & CS_PLATFORM_BINARY) == 0) {
+		flags = 0;
 	}
 	if (call != AMFI_SYSCALL_CHECK_DYLD_POLICY) {
 		return ENOPOLICY;               /* what user space got before there was a handler */
@@ -225,6 +278,49 @@ minisandbox_container_path(user_addr_t arg)
 }
 
 /* Which request numbers have been seen: one log line each, to learn what user space asks for. */
+/*
+ * Request 2, sandbox_check(): the argument is { u64 *result, u64 pid, char *operation, u64 filter type,
+ * u64 filter, u64 flags } (libsystem_sandbox's sandbox_check_common); *result nonzero means "denied", or,
+ * when no operation is named, "this process is sandboxed". Everything is allowed, so *result stays 0 --
+ * except for Messages' BlastDoor, which asks whether it is sandboxed and traps if not ("BlastDoor cannot run
+ * unsandboxed", BlastDoor/Sandbox.swift): to it the answer is yes. Without that no incoming SMS is shown.
+ */
+#define SANDBOX_SYSCALL_CHECK           2
+
+static int
+minisandbox_check(struct proc *p, user_addr_t arg)
+{
+	struct {
+		uint64_t result;
+		uint64_t pid;
+		uint64_t operation;
+		uint64_t filter_type;
+		uint64_t filter;
+		uint64_t flags;
+	} args;
+	uint64_t yes = 1;
+	char name[MAXCOMLEN + 1] = "";
+
+	if (copyin(arg, &args, sizeof(args)) != 0 || args.operation != 0 || args.result == 0) {
+		return 0;
+	}
+	if ((int)args.pid == proc_getpid(p)) {
+		strlcpy(name, p->p_comm, sizeof(name));
+	} else {
+		proc_t q = proc_find((int)args.pid);
+
+		if (q != PROC_NULL) {
+			strlcpy(name, q->p_comm, sizeof(name));
+			proc_rele(q);
+		}
+	}
+	if (strncmp(name, "MessagesBlastDo", 15) != 0) {
+		return 0;
+	}
+	(void)copyout(&yes, (user_addr_t)args.result, sizeof(yes));
+	return 0;
+}
+
 static uint64_t minisandbox_seen;
 
 static int
@@ -237,6 +333,9 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	}
 	if (call == SANDBOX_SYSCALL_CONTAINER_PATH) {
 		return minisandbox_container_path(arg);
+	}
+	if (call == SANDBOX_SYSCALL_CHECK) {
+		return minisandbox_check(p, arg);
 	}
 	return 0;
 }
@@ -322,7 +421,7 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 	static unsigned seen_count;
 	proc_t proc = current_proc();
 
-	if (priv == PRIV_WORK_INTERVAL) {
+	if (priv == PRIV_WORK_INTERVAL || minimac_security_level() == MINIMAC_SECURITY_OFF) {
 		return 0;
 	}
 	/* (the entitlements are the current process's: only for a question about its own credential) */
@@ -364,6 +463,14 @@ SECURITY_READ_ONLY_LATE(static mac_policy_handle_t) minisandbox_handle;
 void
 minimac_policy_init(void)
 {
+	static const char *const names[] = { "off", "bringup", "full" };
+	int level = minimac_security_level();
+
 	mac_policy_register(&miniamfi_conf, &miniamfi_handle, NULL);
 	mac_policy_register(&minisandbox_conf, &minisandbox_handle, NULL);
+	printf("security: %s (boot-arg security=full|bringup|off): AMFI stand-in, Sandbox stand-in; "
+	    "privileges %s; dyld freedoms %s; code-signing enforcement %s\n", names[level],
+	    level == MINIMAC_SECURITY_OFF ? "for everyone" : "by entitlement",
+	    level == MINIMAC_SECURITY_FULL ? "for platform binaries" : "for everyone",
+	    level == MINIMAC_SECURITY_FULL ? "for every process" : level == MINIMAC_SECURITY_OFF ? "off" : "shared cache only");
 }

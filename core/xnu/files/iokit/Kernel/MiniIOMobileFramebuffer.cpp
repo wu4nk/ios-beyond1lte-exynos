@@ -25,6 +25,9 @@
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <kern/thread_call.h>
+#include <kern/processor.h>
+#include <machine/machine_routines.h>
+#include <mach/processor_info.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/thread_policy.h>
@@ -42,7 +45,129 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 
 #include "MiniIOSurface.h"
 
+extern "C" void hakios_vgpu3d_display_surface(uint32_t sid);       /* bsd/dev/hakios.vgpu3d_xnu.c */
+extern "C" bool hakios_vgpu3d_host_owns(uint32_t sid);
+
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" int hakios_panel_brightness(int level);
+extern "C" int hakios_panel_power(int on);              /* drivers/gpu/hakios.backlight.cpp: the display on/off (b1v188) */       /* drivers/gpu/hakios.backlight.cpp: 0 if a panel driver took it, else ENODEV */
+extern "C" void hakios_backlight_publish(IOService * display);  /* the same: AppleARMBacklight, with boot-arg backlight= */
+
+/*
+ * Scion shared framebuffer (SCFB), for the Android Virtualization Framework: crosvm has no ramfb,
+ * and an ordinary app cannot take crosvm's virtio-gpu display. Instead the app lends the VM a
+ * slice of RAM that it maps too (an ashmem region crosvm maps as guest memory), and the boot
+ * framebuffer is in it. avfboot (avf/shim) finds it in the kernel parameters
+ * scfb.addr=PA scfb.size=N scfb.w=W scfb.h=H, keeps it out of the kernel's memory, writes the
+ * header below and points boot_args' video at buffer 0. Here, every frame that has been drawn
+ * into the panel's memory is published: frame_seq goes up, and the app copies the buffer to its
+ * screen. There is one buffer, drawn in place (the layers of a swap only redraw what they cover),
+ * so it is guarded like a seqlock: before drawing we wait while the app is copying
+ * (host_reading, 4 ms at most) and set drawing; the app waits while drawing is set and copies
+ * again if a frame began meanwhile. No half-drawn frame reaches the screen. The header layout is
+ * the app's (display/SCFB.md in scion-avf); only the fields used are named here.
+ */
+#define SCFB_MAGIC              0x42464353u     /* "SCFB" */
+#define SCFB_F_READY            1u              /* the header is valid */
+#define SCFB_F_POLL             2u              /* nothing publishes frames yet: copy now and then */
+#define SCFB_F_DAMAGE           4u              /* dirty[] is exact: an empty rectangle means nothing changed */
+struct scfb_header {
+	uint32_t        magic, version;
+	uint32_t        width, height;
+	uint32_t        stride, format;
+	uint32_t        buf_offset[2];
+	uint32_t        nbufs, flags;
+	uint32_t        front;
+	uint32_t        drawing;                /* 1 while a frame is drawn into the buffer (seqlock with host_reading) */
+	uint64_t        frame_seq;              /* frames published */
+	uint64_t        input_seq;              /* (input reports consumed: not known here, 0) */
+	uint64_t        guest_ns;               /* when the frame was published */
+	uint32_t        dirty[4];               /* x, y, width, height that changed */
+	uint64_t        host_seq;               /* the app: last frame copied */
+	uint64_t        host_reading;
+	uint64_t        host_ns;
+};
+/*
+ * virtio-gpu 2D (bsd/dev/hakios.vgpu.c): the panel when the loader left no framebuffer, e.g.
+ * QEMU with -device virtio-gpu-pci and no ramfb. Each frame is then sent with hakios_vgpu_flush.
+ */
+extern "C" int hakios_vgpu_display(void ** fb, uint32_t * width, uint32_t * height, uint32_t * stride);
+extern "C" int hakios_vgpu_flush(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+static bool gVGPU;
+
+static TUNABLE(uint64_t, gSCFBAddr, "scfb.addr", 0);
+static volatile struct scfb_header * gSCFB;
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+static void
+scfbAttach(void)
+{
+	volatile struct scfb_header * h;
+
+	if (gSCFBAddr == 0) {
+		return;
+	}
+	h = (volatile struct scfb_header *) ml_io_map((vm_offset_t) gSCFBAddr, PAGE_SIZE);
+	if (h == NULL || h->magic != SCFB_MAGIC) {
+		IOLog("MiniIOMobileFramebuffer: no shared framebuffer header at 0x%llx\n", gSCFBAddr);
+		return;
+	}
+	IOLog("MiniIOMobileFramebuffer: shared framebuffer at 0x%llx: %ux%u, %u bytes a row, format 0x%x, app at frame %llu\n",
+	    gSCFBAddr, h->width, h->height, h->stride, h->format, h->host_seq);
+	gSCFB = h;
+}
+
+/* A frame is about to be drawn into the panel's memory: wait for the app to finish copying. */
+static void
+scfbBeginDraw(void)
+{
+	volatile struct scfb_header * h = gSCFB;
+	uint64_t deadline;
+
+	if (h == NULL) {
+		return;
+	}
+	clock_interval_to_deadline(4, NSEC_PER_MSEC, &deadline);
+	for (;;) {
+		while (h->host_reading != 0 && mach_absolute_time() < deadline) {
+		}
+		h->drawing = 1;
+		__builtin_arm_dsb(0xb);
+		if (h->host_reading == 0 || mach_absolute_time() >= deadline) {
+			break;
+		}
+		h->drawing = 0;                 /* both at once: the app goes first */
+		__builtin_arm_dsb(0xb);
+	}
+}
+
+/*
+ * The frame is in the panel's memory: tell the app what changed. exact: the rectangle is the
+ * whole change (empty when nothing did), as the shadow comparison in drawRows finds it.
+ */
+static void
+scfbPublish(uint32_t x, uint32_t y, uint32_t width, uint32_t height, bool exact)
+{
+	volatile struct scfb_header * h = gSCFB;
+	uint64_t nanos;
+
+	if (h == NULL) {
+		return;
+	}
+	__builtin_arm_dsb(0xf);                 /* (SY) the frame's write-combined stores are out */
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nanos);
+	h->dirty[0] = x;
+	h->dirty[1] = y;
+	h->dirty[2] = width;
+	h->dirty[3] = height;
+	h->guest_ns = nanos;
+	h->front = 0;
+	__builtin_arm_dmb(0xb);
+	h->drawing = 0;
+	h->frame_seq = h->frame_seq + 1;
+	h->flags = SCFB_F_READY | (exact ? SCFB_F_DAMAGE : 0);   /* from now on every frame says so itself */
+	__builtin_arm_dsb(0xb);
+}
 
 /* IOConnectCallMethod selectors of the framebuffer user client (Darwin userland 16.5) */
 enum {
@@ -124,7 +249,8 @@ static bool
 nativeArtworkIdentity(void)
 {
 	bool supported = ((gFBWidth == 1368 || gFBWidth == 1440) && gFBHeight == 2960) ||
-	    (gFBWidth == 1080 && gFBHeight == 2220) || (gFBWidth == 1188 && gFBHeight == 2442);
+	    (gFBWidth == 1080 && gFBHeight == 2220) || (gFBWidth == 1188 && gFBHeight == 2442) ||
+	    (gFBWidth == 1188 && gFBHeight == 2508);     /* HakiOS (patch 1515): the Galaxy S10's 9:19 panel */
 	if (!gFBNativeUI || !supported || gFBScale != 0) {
 		return false;
 	}
@@ -348,6 +474,133 @@ hakios_fb_submit_thread_id(void)
 	return __atomic_load_n(&gFrameSubmitThreadID, __ATOMIC_ACQUIRE);
 }
 SYSCTL_DECL(_kern_hakios);
+
+/*
+ * HakiOS gpu_panel=1 (patch 1515): the GPU draws each frame, scaled, straight into memory the display controller scans
+ * out, through surfaces whose memory that is (MiniIOSurface.cpp, "HakiosPanel" = the buffer's number); this driver
+ * copies nothing of such a frame. With fb_flip=1 there are three such buffers (the boot framebuffer and two of the DPU
+ * driver's): the GPU draws into one neither shown nor about to be, and the DECON is flipped to it at a refresh -- no
+ * frame is ever half old, half new. Without, the one buffer is the boot framebuffer, written while it is scanned.
+ *   kern.hakios.fb_panel         read: width, height, bytes a row, how many buffers (0s: gpu_panel is off)
+ *   kern.hakios.fb_swap_sids     read: the surfaces the window server's swaps have shown in layer 0 lately (8): the
+ *                                GL library draws only these into the panel, never a picture made off the screen
+ *   kern.hakios.fb_panel_next    read: the buffer to draw the next frame into, once one is free (at most 50 ms)
+ *   kern.hakios.gpu_panel_post   write: (buffer << 28) | surface ID, once the GPU has been given the frame; the next
+ *                                swap of that surface (alone, covering the display) shows that buffer
+ */
+extern "C" int hakios_ufs_second(char * line, unsigned long size);
+extern "C" int hakios_mali_calls_second(char * line, unsigned long size);
+extern "C" kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, host_t * host,
+    processor_info_t info, mach_msg_type_number_t * count);
+#define PANEL_BUFFERS   3
+#define PANEL_NONE      (~0u)
+class IOMobileFramebuffer;
+static uint32_t gGpuPanel;
+static IOMobileFramebuffer * gPanelOwner;
+static uint64_t gPanelPhys[PANEL_BUFFERS];
+static uint32_t gPanelCount, gPanelWidth, gPanelHeight, gPanelRowBytes;
+static uint32_t gSwapSids[8], gSwapSidsNext;
+static volatile uint32_t gPanelSid, gPanelPosts, gPanelPostedBuffer = PANEL_NONE, gPanelClaimed = PANEL_NONE;
+static volatile uint32_t gPanelFront, gPanelPending = PANEL_NONE;      /* (the scan-out's, as this driver last left them) */
+
+extern "C" int
+hakios_fb_panel_buffer(unsigned index, uint64_t * phys, uint32_t * width, uint32_t * height, uint32_t * rowbytes)
+{
+	if (!gGpuPanel || index >= gPanelCount || gPanelPhys[index] == 0) {
+		return -1;
+	}
+	*phys = gPanelPhys[index];
+	*width = gPanelWidth;
+	*height = gPanelHeight;
+	*rowbytes = gPanelRowBytes;
+	return 0;
+}
+
+extern "C" int
+hakios_fb_panel(uint64_t * phys, uint32_t * width, uint32_t * height, uint32_t * rowbytes)
+{
+	return hakios_fb_panel_buffer(0, phys, width, height, rowbytes);
+}
+
+static int
+swapSidsSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	uint32_t sids[8];
+
+	memcpy(sids, gSwapSids, sizeof(sids));
+	return SYSCTL_OUT(req, sids, sizeof(sids));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_swap_sids, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    swapSidsSysctl, "IU", "gpu_panel: the surfaces lately shown in layer 0");
+
+static int
+panelSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	uint32_t panel[4] = { 0, 0, 0, 0 };
+
+	if (gGpuPanel && gPanelCount != 0) {
+		panel[0] = gPanelWidth;
+		panel[1] = gPanelHeight;
+		panel[2] = gPanelRowBytes;
+		panel[3] = gPanelCount;
+	}
+	return SYSCTL_OUT(req, panel, sizeof(panel));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_panel, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    panelSysctl, "IU", "gpu_panel: the panel's width, height, bytes a row, buffers (0s: gpu_panel is off)");
+
+/* a buffer neither shown, nor flipped to and not yet taken, nor drawn into and not yet shown; PANEL_NONE if none is */
+static uint32_t
+panelFree(void)
+{
+	uint32_t posted = gPanelPostedBuffer;
+
+	for (uint32_t b = 0; b < gPanelCount; b++) {
+		if (b != gPanelFront && b != gPanelPending && b != posted) {
+			return b;
+		}
+	}
+	return PANEL_NONE;
+}
+
+static int
+panelNextSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	uint32_t b = gPanelCount == 1 ? 0 : panelFree();
+
+	for (unsigned waited = 0; b == PANEL_NONE && waited < 50000; waited += 200) {
+		delay(200);
+		b = panelFree();
+	}
+	gPanelClaimed = b;
+	int value = b == PANEL_NONE ? -1 : (int) b;
+	return SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_panel_next, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    panelNextSysctl, "I", "gpu_panel: the buffer to draw the next frame into (-1: none free in 50 ms)");
+
+static int
+panelPostSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	int value = (int) gPanelSid, error = SYSCTL_OUT(req, &value, sizeof(value));
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if ((error = SYSCTL_IN(req, &value, sizeof(value))) != 0) {
+		return error;
+	}
+	if ((uint32_t) value >> 28 >= gPanelCount) {
+		return EINVAL;
+	}
+	gPanelSid = (uint32_t) value & 0x0fffffffu;
+	gPanelPostedBuffer = (uint32_t) value >> 28;
+	gPanelClaimed = PANEL_NONE;
+	__atomic_fetch_add(&gPanelPosts, 1, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_panel_post, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    panelPostSysctl, "I", "gpu_panel: (buffer << 28) | surface: this surface's frame is in that buffer");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_zc_hold, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gZcHold, 0,
     "fb_zc: 1 surfaces in use from SwapEnd on, 2 let go at the refresh and not copied when drawn into again (3: both)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_swapwait, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gSwapWait, 0,
@@ -393,6 +646,7 @@ uint32_t hakios_scanout_refreshes(void);
 void loader_log_line(const char * line);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 vm_offset_t ml_vtophys(vm_offset_t vaddr);
+kern_return_t thread_set_mode_and_absolute_pri(thread_t thread, integer_t policy, integer_t priority); /* policy_internal.h */
 }
 
 static void scanSay(const char * format, ...) __printflike(1, 2);
@@ -481,6 +735,7 @@ class IOMobileFramebuffer : public IOService
 	OSDeclareDefaultStructors(IOMobileFramebuffer);
 
 public:
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
 	IOLock *        fLock;
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
@@ -490,6 +745,22 @@ public:
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
+	uint32_t        fSkipSaid, fScanNotBegun;       /* (patch 1515: the scan-out's diagnostics, its giving up) */
+	uint32_t        fPanelConsumed, fGpuPanelFrames, fGpuPanelSaid;        /* (gpu_panel) */
+	uint32_t        fGpuPanelSecond;
+	uint32_t        fPanelWhy[5];   /* gpu_panel not taking a frame: not posted, mode, layers, not covering, buffer */
+	bool panelOwns(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t sid, uint32_t * buffer);
+	bool panelShow(uint32_t buffer);
+	void panelState(void);
+	/*
+	 * With the shared framebuffer (SCFB): a cached copy of what the panel's memory holds. drawRows
+	 * compares each new row with it and writes only what differs to both, so the app is told
+	 * exactly what changed (and reads of the write-combined panel are never needed). Each thread
+	 * keeps its own bounds and folds them into fDamage* once per share of rows.
+	 */
+	uint32_t *      fShadow;
+	bool            fShadowStale;           /* the panel was drawn without it (text console): rewrite all */
+	uint32_t        fDamageX0, fDamageY0, fDamageX1, fDamageY1;     /* inclusive; X0 > X1: nothing */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
 	 * and copies it there, and whoever made the frame is back at the next one meanwhile. One
@@ -605,6 +876,7 @@ public:
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+	void damage(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
 	static void helperMain(void * self, wait_result_t result);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
 	unsigned        fThreads;
@@ -745,6 +1017,78 @@ IOMobileFramebuffer::publishModes(void)
 	OSSafeReleaseNULL(color);
 }
 
+/*
+ * What iOS sets on the display service -- its brightness, among other things, on a phone whose panel this kernel can
+ * dim: hakios_panel_brightness() (drivers/gpu/hakios.backlight.cpp) hands it to the panel driver that registered there,
+ * the Galaxy S9's (drivers/gpu/hakios.s6e3ha8.c); with none, ENODEV. Which key iOS 16's CoreBrightness uses for an
+ * OLED iPhone's display is not known here yet (boot-arg backlight= publishes AppleARMBacklight as well, to find out
+ * whether it is that service iOS sets instead): the first calls are said in the log, key by key, with the
+ * value of a number, and a key named "brightness" (any case) with a number from 0 to 1 or to 255 is taken as the
+ * brightness. Nothing is kept in the registry, and what is not a brightness is refused as IOService refuses it.
+ */
+static bool
+is_brightness(const char * key)
+{
+	static const char want[] = "brightness";
+
+	for (unsigned i = 0; i < sizeof(want); i++) {
+		char c = key[i];
+
+		if (c >= 'A' && c <= 'Z') {
+			c = (char)(c - 'A' + 'a');
+		}
+		if (c != want[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+IOReturn
+IOMobileFramebuffer::setProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator * keys;
+	OSObject * next;
+	static unsigned said;
+	char who[32] = "?";
+	bool taken = false;
+
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	keys = OSCollectionIterator::withCollection(dict);
+	if (keys == NULL) {
+		return kIOReturnNoMemory;
+	}
+	proc_selfname(who, sizeof(who));
+	while ((next = keys->getNextObject()) != NULL) {
+		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
+		OSNumber * number = key ? OSDynamicCast(OSNumber, dict->getObject(key)) : NULL;
+
+		if (key == NULL) {
+			continue;
+		}
+		if (said < 64) {
+			said++;
+			if (number != NULL) {
+				IOLog("IOMobileFramebuffer: %s sets %s = %llu\n", who, key->getCStringNoCopy(), number->unsigned64BitValue());
+			} else {
+				IOLog("IOMobileFramebuffer: %s sets %s (%s)\n", who, key->getCStringNoCopy(),
+				    dict->getObject(key) ? dict->getObject(key)->getMetaClass()->getClassName() : "?");
+			}
+		}
+		if (number != NULL && is_brightness(key->getCStringNoCopy())) {
+			uint64_t value = number->unsigned64BitValue();
+
+			/* (refused, as before, where no panel driver takes it: every other phone) */
+			taken = hakios_panel_brightness(value <= 1 ? (int)(value * 255) : value > 255 ? 255 : (int)value) == 0;
+		}
+	}
+	keys->release();
+	return taken ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
 bool
 IOMobileFramebuffer::start(IOService * provider)
 {
@@ -753,10 +1097,17 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	void * vgpuFB = NULL;
+	uint32_t vgpuWidth = 0, vgpuHeight = 0, vgpuStride = 0;
+
 	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || vinfo.v_depth != 32) {
-		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
-		    vinfo.v_depth);
-		return false;
+		if (hakios_vgpu_display(&vgpuFB, &vgpuWidth, &vgpuHeight, &vgpuStride) != 0) {
+			IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u), and no virtio-gpu\n",
+			    vinfo.v_width, vinfo.v_height, vinfo.v_depth);
+			return false;
+		}
+		gVGPU = true;
+		IOLog("MiniIOMobileFramebuffer: the panel is virtio-gpu's scanout, %ux%u\n", vgpuWidth, vgpuHeight);
 	}
 	if (gMeasure && kernel_thread_start(measurePanel, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -779,10 +1130,10 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_set_thread_name(thread, "frames to the panel: a helper");
 		thread_deallocate(thread);
 	}
-	fBase = (uint8_t *) vinfo.v_baseaddr;
-	fPanelWidth = vinfo.v_width;
-	fPanelHeight = vinfo.v_height;
-	fRowBytes = vinfo.v_rowbytes;
+	fBase = gVGPU ? (uint8_t *) vgpuFB : (uint8_t *) vinfo.v_baseaddr;
+	fPanelWidth = gVGPU ? vgpuWidth : vinfo.v_width;
+	fPanelHeight = gVGPU ? vgpuHeight : vinfo.v_height;
+	fRowBytes = gVGPU ? vgpuStride : vinfo.v_rowbytes;
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
@@ -802,6 +1153,14 @@ IOMobileFramebuffer::start(IOService * provider)
 		}
 	}
 	fColumn = IONewZero(uint32_t, fPanelWidth);
+	scfbAttach();
+	if (gSCFB != NULL) {
+		fShadow = (uint32_t *) IOMalloc((size_t) fPanelWidth * fPanelHeight * 4);
+		fShadowStale = true;
+		if (fShadow == NULL) {
+			IOLog("MiniIOMobileFramebuffer: no memory for the shadow of the panel: every frame is published whole\n");
+		}
+	}
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
@@ -811,8 +1170,31 @@ IOMobileFramebuffer::start(IOService * provider)
 	fBootWidth = fPanelWidth;
 	fBootHeight = fPanelHeight;
 	fBootRowBytes = fRowBytes;
+	(void) PE_parse_boot_argn("gpu_panel", &gGpuPanel, sizeof(gGpuPanel));   /* (here: the panel is set up now, below) */
 	fScanFront = fScanPending = fScanTarget = NO_BUFFER;
 	scanSetup();
+	if (gGpuPanel && !gVGPU) {
+		gPanelOwner = this;
+		gPanelWidth = fPanelWidth;
+		gPanelHeight = fPanelHeight;
+		gPanelRowBytes = fRowBytes;
+		if (fScanMode == -1 && fScanCount == PANEL_BUFFERS) {
+			/* fb_flip: its three buffers (the boot framebuffer the first), flipped between at refreshes */
+			for (unsigned i = 0; i < PANEL_BUFFERS; i++) {
+				gPanelPhys[i] = fScanPhys[i];
+			}
+			gPanelCount = PANEL_BUFFERS;
+		} else {
+			gPanelPhys[0] = vinfo.v_physaddr != 0 ? vinfo.v_physaddr : ml_vtophys((vm_offset_t) vinfo.v_baseaddr);
+			gPanelCount = 1;
+		}
+		gPanelFront = 0;
+		gPanelPending = PANEL_NONE;
+		IOLog("MiniIOMobileFramebuffer: gpu_panel: %u buffer%s of %ux%u (%u bytes a row) at %#llx %#llx %#llx for the GPU%s\n",
+		    gPanelCount, gPanelCount == 1 ? "" : "s", gPanelWidth, gPanelHeight, gPanelRowBytes, gPanelPhys[0],
+		    gPanelPhys[1], gPanelPhys[2], gPanelCount == 1 ? ": the boot framebuffer alone, written while it is scanned" :
+		    ", flipped between at refreshes");
+	}
 	gScanOwner = this;
 	if (gTimerCoalescing == 0 && mach_timer_coalescing_enabled) {
 		mach_timer_coalescing_enabled = FALSE;
@@ -864,6 +1246,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	publishModes();
 	setName("disp0");
 	registerService();
+	hakios_backlight_publish(this);
 	return true;
 }
 
@@ -1012,6 +1395,7 @@ struct RowJob {
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
 	bool            filter, unscaled;
+	bool force;              /* SCFB: write every row whole (the shadow does not match the panel) */
 };
 
 void
@@ -1022,6 +1406,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
+	uint32_t dx0 = ~0u, dy0 = ~0u, dx1 = 0, dy1 = 0;        /* what this share changed */
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -1031,6 +1416,31 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			continue;
 		}
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+		if (fShadow != NULL && job->unscaled) {
+			/* the changed span of the row, by the shadow; only that goes to the panel */
+			const uint32_t * row = (const uint32_t *) (pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4);
+			uint32_t * shadow = fShadow + (size_t) y * fPanelWidth + px0;
+			int32_t a = 0, b = sw - 1;
+
+			if (!job->force) {
+				while (a < sw && shadow[a] == row[a]) {
+					a++;
+				}
+				if (a == sw) {
+					continue;
+				}
+				while (b > a && shadow[b] == row[b]) {
+					b--;
+				}
+			}
+			memcpy(shadow + a, row + a, (size_t) (b - a + 1) * 4);
+			memcpy(to + px0 + a, row + a, (size_t) (b - a + 1) * 4);
+			dx0 = (uint32_t) (px0 + a) < dx0 ? (uint32_t) (px0 + a) : dx0;
+			dx1 = (uint32_t) (px0 + b) > dx1 ? (uint32_t) (px0 + b) : dx1;
+			dy0 = (uint32_t) y < dy0 ? (uint32_t) y : dy0;
+			dy1 = (uint32_t) y;
+			continue;
+		}
 		if (job->unscaled) {
 			/* not scaled at all */
 			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
@@ -1058,6 +1468,36 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			}
 		} else {
 			from = (const uint32_t *) (pixels + (size_t) (sy + (int64_t) (y - py0) * sh / (py1 - py0)) * stride);
+		}
+		if (fShadow != NULL) {
+			/* scaled: pixel by pixel against the shadow, only changes written to the panel */
+			uint32_t * shadow = fShadow + (size_t) y * fPanelWidth;
+			int32_t a = -1, b = -1;
+
+			for (int32_t x = cx0; x < cx1; x++) {
+				uint32_t c = fColumn[x], value;
+
+				if (filter) {
+					uint32_t w = fColumnWeight[x], p = from[c];
+
+					value = w == 0 || p == from[c + 1] ? p : blend(p, from[c + 1], w);
+				} else {
+					value = from[c];
+				}
+				if (job->force || shadow[x] != value) {
+					shadow[x] = value;
+					to[x] = value;
+					a = a < 0 ? x : a;
+					b = x;
+				}
+			}
+			if (a >= 0) {
+				dx0 = (uint32_t) a < dx0 ? (uint32_t) a : dx0;
+				dx1 = (uint32_t) b > dx1 ? (uint32_t) b : dx1;
+				dy0 = (uint32_t) y < dy0 ? (uint32_t) y : dy0;
+				dy1 = (uint32_t) y;
+			}
+			continue;
 		}
 		if (fDiff) {
 			for (int32_t x = cx0; x < cx1; x++) {
@@ -1089,6 +1529,37 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			}
 		}
 	}
+	if (dx0 <= dx1) {
+		damage(dx0, dy0, dx1, dy1);
+	}
+}
+
+/* Folds a share's changed bounds into the frame's (shares run on several threads at once). */
+static inline void
+atomicMin(uint32_t * p, uint32_t v)
+{
+	uint32_t old = __atomic_load_n(p, __ATOMIC_RELAXED);
+
+	while (v < old && !__atomic_compare_exchange_n(p, &old, v, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
+static inline void
+atomicMax(uint32_t * p, uint32_t v)
+{
+	uint32_t old = __atomic_load_n(p, __ATOMIC_RELAXED);
+
+	while (v > old && !__atomic_compare_exchange_n(p, &old, v, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
+void
+IOMobileFramebuffer::damage(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+	atomicMin(&fDamageX0, x0);
+	atomicMin(&fDamageY0, y0);
+	atomicMax(&fDamageX1, x1);
+	atomicMax(&fDamageY1, y1);
 }
 
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
@@ -1250,6 +1721,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	job.force = fShadowStale;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, job.ry0, job.ry1, fBlendRow);
 		return;
@@ -1383,6 +1855,10 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		if (sid != 0) {
+			/* (SCGPU: a frame drawn into this surface is shown by the host itself: bsd/dev/hakios.vgpu3d_xnu.c) */
+			hakios_vgpu3d_display_surface(sid);
+		}
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -1432,6 +1908,104 @@ IOMobileFramebuffer::swapSource(void)
 }
 
 /* fb_cpu selects placement only; it does not change scheduling priority. */
+/*
+ * gpu_panel: whether the GPU has drawn this swap's frame into the panel: the surface it said it did, a new word of it
+ * since the last such frame, the surface alone (no other layer) and covering the display, frames into the boot
+ * framebuffer (no scan-out). Every surface shown in layer 0 is remembered (fb_swap_sids) for the GL library.
+ */
+static bool coversDisplay(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t width, uint32_t height);
+
+bool
+IOMobileFramebuffer::panelOwns(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t sid, uint32_t * buffer)
+{
+	uint32_t posts = __atomic_load_n(&gPanelPosts, __ATOMIC_ACQUIRE);
+	bool known = false;
+
+	for (unsigned i = 0; i < 8; i++) {
+		known = known || gSwapSids[i] == sid;
+	}
+	if (!known && sid != 0) {
+		gSwapSids[gSwapSidsNext++ % 8] = sid;
+	}
+	if (!gGpuPanel || gPanelCount == 0) {
+		return false;
+	}
+	if (sid != gPanelSid || posts == fPanelConsumed) {
+		fPanelWhy[0]++;
+		return false;
+	}
+	/* (one buffer: only while frames go into the boot framebuffer; three: only while flips are, or are about to be) */
+	if (gPanelCount == 1 ? fScanMode != 0 || fBase != fBootBase : fScanMode != 1 && fScanMode != -1) {
+		fPanelWhy[1]++;
+		return false;
+	}
+	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
+		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+			fPanelWhy[2]++;
+			return false;
+		}
+	}
+	if (!coversDisplay(swap, surfaces, fWidth, fHeight)) {
+		fPanelWhy[3]++;
+		return false;
+	}
+	*buffer = gPanelPostedBuffer;
+	if (*buffer >= gPanelCount) {
+		fPanelWhy[4]++;
+		return false;
+	}
+	fPanelConsumed = posts;
+	if (fGpuPanelSaid++ < 3) {
+		scanSay("MiniIOMobileFramebuffer: gpu_panel: swap #%u: surface %u drawn into buffer %u by the GPU: nothing copied\n",
+		    fSwapsShown, sid, *buffer);
+	}
+	return true;
+}
+
+/* the scan-out's state where the sysctls see it (fb_panel_next: which buffer is free) */
+void
+IOMobileFramebuffer::panelState(void)
+{
+	gPanelFront = fScanFront < PANEL_BUFFERS ? fScanFront : PANEL_NONE;
+	gPanelPending = fScanPending < PANEL_BUFFERS ? fScanPending : PANEL_NONE;
+}
+
+/*
+ * gpu_panel with flips: the frame is in `buffer` already; the flip before it waited for (taken at a refresh), then the
+ * flip to it asked for (the first time: the buffers handed to the DPU driver). False if the scan-out was given up.
+ */
+bool
+IOMobileFramebuffer::panelShow(uint32_t buffer)
+{
+	bool ok = true;
+
+	if (gPanelCount == 1) {
+		ok = true;                                      /* (the boot framebuffer: on the panel already) */
+	} else if (fScanMode == -1) {
+		if (hakios_scanout_attach(1, fScanPhys, fScanCount, fScanWidth, fScanHeight, fScanRowBytes, buffer) != 0) {
+			scanDrop("the display controller did not take the buffers");
+			ok = false;
+		} else {
+			scanSay("MiniIOMobileFramebuffer: gpu_panel: fb_flip taken: the GPU's frames flipped to at the DECON's "
+			    "refresh, from buffer %u on\n", buffer);
+			fScanMode = 1;
+			if (buffer != fScanFront) {
+				fScanPending = buffer;
+			}
+		}
+	} else if (fScanMode == 1 && scanLatch()) {
+		hakios_scanout_flip(buffer);
+		fScanPending = buffer;
+	} else {
+		ok = false;
+	}
+	/* (no longer "drawn into, not yet shown" -- unless the GL library has posted the next frame meanwhile) */
+	uint32_t expected = buffer;
+	__atomic_compare_exchange_n(&gPanelPostedBuffer, &expected, PANEL_NONE, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	panelState();
+	return ok;
+}
+
 void
 IOMobileFramebuffer::bindRenderThread(void)
 {
@@ -1472,6 +2046,19 @@ IOMobileFramebuffer::renderThread(void)
 		return;
 	}
 	fRTThread = thread;
+	/*
+	 * With fb_cpu the thread is bound to a processor, and XNU binds no real-time thread (thread_bind_internal():
+	 * "assert(thread->sched_pri < BASEPRI_RTQUEUES)", rdar 15102234 -- the S10's b1v069 panicked so at its first swap).
+	 * Then the highest a user thread may have, fixed (round robin: no decay with the processor time it takes), on its
+	 * processor: above every application's thread (the UI's 47), below the kernel's own.
+	 */
+	if (gRenderCpu >= 0) {
+		kr = thread_set_mode_and_absolute_pri(thread, 2 /* POLICY_RR */, 63 /* MAXPRI_USER */);
+		proc_selfname(name, sizeof(name));
+		scanSay("MiniIOMobileFramebuffer: fb_rt: %s[%d] thread %#llx given a fixed priority, 63 asked (bound by fb_cpu, "
+		    "so not real-time): %d\n", name, proc_selfpid(), thread_tid(thread), kr);
+		return;
+	}
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
 	nanoseconds_to_absolutetime((uint64_t) (gRenderRTMicros >= 500 && gRenderRTMicros <= 15000 ? gRenderRTMicros : 8000) *
 	    NSEC_PER_USEC, &work);
@@ -1785,6 +2372,7 @@ IOMobileFramebuffer::scanSetup(void)
 	(void) PE_parse_boot_argn("fb_zc_hold", &gZcHold, sizeof(gZcHold));
 	(void) PE_parse_boot_argn("fb_rt", &gRenderRT, sizeof(gRenderRT));
 	(void) PE_parse_boot_argn("fb_cpu", &gRenderCpu, sizeof(gRenderCpu));
+	(void) PE_parse_boot_argn("gpu_panel", &gGpuPanel, sizeof(gGpuPanel));
 	(void) PE_parse_boot_argn("fb_swapwait", &gSwapWait, sizeof(gSwapWait));
 	(void) PE_parse_boot_argn("fb_rt_us", &gRenderRTMicros, sizeof(gRenderRTMicros));
 	if (gZeroCopy && want == 2 && carve) {
@@ -1808,7 +2396,11 @@ IOMobileFramebuffer::scanBegin(bool covered)
 	if (fScanMode == 0) {
 		return false;
 	}
-	for (t = 0; t < fScanCount && (t == fScanFront || t == fScanPending); t++) {
+	for (t = 0; t < fScanCount && (t == fScanFront || t == fScanPending || (gGpuPanel && gPanelCount > 1 &&
+	    (t == gPanelClaimed || t == gPanelPostedBuffer))); t++) {
+	}
+	if (t >= fScanCount) {
+		return false;           /* (gpu_panel: the GPU is drawing into the one left) */
 	}
 	fScanTarget = t;
 	if (!fScanSaid) {
@@ -1908,6 +2500,10 @@ IOMobileFramebuffer::scanLatch(void)
 void
 IOMobileFramebuffer::scanTaken(void)
 {
+	struct PanelStateAfter {
+		IOMobileFramebuffer * fb;
+		~PanelStateAfter() { fb->panelState(); }
+	} after = { this };
 	zcLetGo(&fZcFront);
 	markShown(fFlipID);
 	if (fScanPending != NO_BUFFER) {
@@ -2062,6 +2658,8 @@ IOMobileFramebuffer::scanDrop(const char * why)
 	fScanFront = fScanPending = fScanTarget = NO_BUFFER;
 	zcLetGo(&fZcFront);                     /* (the boot framebuffer is shown now, no surface) */
 	zcLetGo(&fZcPending);
+	gPanelCount = gPanelCount > 1 ? 0 : gPanelCount;        /* (gpu_panel's three buffers are no longer scanned out) */
+	panelState();
 }
 
 /*
@@ -2176,7 +2774,8 @@ IOMobileFramebuffer::fpsLine(void)
 	fFpsShown = fFpsFlips = fFpsPartial = fFpsSameSurface = fFpsUndrawn = 0;
 	fFpsDraw = fFpsDrawMax = fFpsWait = fFpsWaitMax = 0;
 	mode = fScanMode == 2 ? "dpp: VGF0 scales" : fScanMode == 1 ? "flip" : fScanMode < 0 ? "flip/dpp not yet taken" :
-	    "boot framebuffer";
+	    fGpuPanelFrames != 0 ? "boot framebuffer, drawn into by the GPU (gpu_panel)" : "boot framebuffer";
+	fGpuPanelFrames = 0;
 	IOLockUnlock(fLock);
 	refreshed = refreshes - fFpsRefreshes;
 	fFpsRefreshes = refreshes;
@@ -2222,6 +2821,54 @@ IOMobileFramebuffer::fpsLine(void)
 		snprintf(line, sizeof(line), "fps: idle (%u refreshes in the last second; %s)\n", refreshed, mode);
 		loader_log_line(line);
 		IOLog("%s", line);
+	}
+	/* gpu_panel: of the frames shown, how many the GPU drew straight in, and why the others were not (the processor's) */
+	if (gGpuPanel && (fGpuPanelSecond != 0 || fPanelWhy[0] + fPanelWhy[1] + fPanelWhy[2] + fPanelWhy[3] + fPanelWhy[4] != 0)) {
+		snprintf(line, sizeof(line), "gpu_panel: %u frames by the GPU; not: %u not drawn by it (another surface, or not posted "
+		    "yet), %u scan-out mode, %u more layers than one, %u not covering the display, %u no buffer\n", fGpuPanelSecond,
+		    fPanelWhy[0], fPanelWhy[1], fPanelWhy[2], fPanelWhy[3], fPanelWhy[4]);
+		loader_log_line(line);
+	}
+	fGpuPanelSecond = 0;
+	memset(fPanelWhy, 0, sizeof(fPanelWhy));
+	/* where the second went, said whenever anything was busy: each core's share (busy %), and what was read from flash */
+	{
+		static uint32_t before[8][CPU_STATE_MAX];
+		char * at = line;
+		bool busy = false;
+
+		at += snprintf(at, sizeof(line), "load:");
+		for (int cpu = 0; cpu < 8 && cpu <= ml_get_max_cpu_number(); cpu++) {
+			processor_t processor = cpu_to_processor(cpu);
+			struct processor_cpu_load_info load;
+			mach_msg_type_number_t count = PROCESSOR_CPU_LOAD_INFO_COUNT;
+			host_t host;
+			uint32_t d[CPU_STATE_MAX], all = 0;
+
+			if (processor == NULL || processor_info(processor, PROCESSOR_CPU_LOAD_INFO, &host, (processor_info_t) &load,
+			    &count) != KERN_SUCCESS) {
+				continue;
+			}
+			for (int i = 0; i < CPU_STATE_MAX; i++) {
+				d[i] = load.cpu_ticks[i] - before[cpu][i];
+				before[cpu][i] = load.cpu_ticks[i];
+				all += d[i];
+			}
+			uint32_t pct = all ? (d[CPU_STATE_USER] + d[CPU_STATE_SYSTEM] + d[CPU_STATE_NICE]) * 100 / all : 0;
+			busy = busy || pct >= 20;
+			at += snprintf(at, sizeof(line) - (size_t) (at - line), " cpu%d %u%% (user %u%%)", cpu, pct,
+			    all ? d[CPU_STATE_USER] * 100 / all : 0);
+		}
+		snprintf(at, sizeof(line) - (size_t) (at - line), "\n");
+		if (busy) {
+			loader_log_line(line);
+		}
+		if (hakios_ufs_second(line, sizeof(line))) {
+			loader_log_line(line);
+		}
+		if (busy && hakios_mali_calls_second(line, sizeof(line))) {
+			loader_log_line(line);
+		}
 	}
 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(fFpsCall, deadline);
@@ -2281,6 +2928,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool report;
 
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		/* (a surface the host shows itself is never waited for, nor drawn here: see below) */
+		if (hakios_vgpu3d_host_owns(swapWord(swap, SWAP_SURFACE(layer)))) {
+			continue;
+		}
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
 			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
 			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
@@ -2360,14 +3011,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fLastSurface = swapWord(swap, SWAP_SURFACE(0));
 	}
 	/* (fb_flip/fb_dpp: into a buffer of its own, from the second picture on: the first is the console's end) */
-	inPlace = fGraphics && zcShow(swap, surfaces);
+	/* gpu_panel: the GPU has drawn this frame into a buffer the panel is scanned out of (or is about to be flipped to) */
+	uint32_t panelBuffer = PANEL_NONE;
+	bool panelFrame = fGraphics && panelOwns(swap, surfaces, swapWord(swap, SWAP_SURFACE(0)), &panelBuffer);
+	if (panelFrame && !panelShow(panelBuffer)) {
+		panelFrame = false;     /* (the scan-out given up: drawn into the boot framebuffer as before) */
+	}
+	inPlace = !panelFrame && fGraphics && zcShow(swap, surfaces);
 	fZcFrame = inPlace;
-	scanned = !inPlace && fGraphics && scanBegin(coversDisplay(swap, surfaces, fWidth, fHeight));
+	scanned = !panelFrame && !inPlace && fGraphics && scanBegin(coversDisplay(swap, surfaces, fWidth, fHeight));
+	/* (flips on and no buffer free of the GPU's: this frame of the processor's is not drawn, rather than over one shown) */
+	bool noBuffer = !panelFrame && !inPlace && !scanned && fScanMode == 1;
+	/*
+	 * HakiOS (patch 1515): the scan-out asked for but never begun (no frame went into its buffers) for 30 frames: given
+	 * up, the frames into the boot framebuffer as without it (the Galaxy S10's fb_dpp sat on the boot logo so)
+	 */
+	if (fScanMode < 0 && !scanned) {
+		if (++fScanNotBegun == 30) {
+			scanDrop("30 frames and none into its buffers");
+		}
+	} else {
+		fScanNotBegun = 0;
+	}
+	if (fScanMode != 0 && fSwapsShown < 12) {
+		/* HakiOS (patch 1515): why a frame goes, or does not go, into the scan-out's buffers (the Galaxy S10's fb_dpp) */
+		MiniIOSurface * s0 = surfaces[0];
+
+		scanSay("MiniIOMobileFramebuffer: scan-out: swap #%u: graphics %d, mode %d, in place %d, scanned %d; layer 0 surface %u "
+		    "%ux%u %u B/px %u planes%s, covers %d\n", fSwapsShown, fGraphics, fScanMode, inPlace, scanned,
+		    swapWord(swap, SWAP_SURFACE(0)), s0 ? s0->info.width : 0, s0 ? s0->info.height : 0,
+		    s0 ? s0->info.bytesPerElement : 0, s0 ? s0->info.planeCount : 0, s0 ? "" : " (none)",
+		    coversDisplay(swap, surfaces, fWidth, fHeight));
+	}
 	if (report) {
 		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
+	scfbBeginDraw();
+	fDamageX0 = fDamageY0 = ~0u;
+	fDamageX1 = fDamageY1 = 0;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
@@ -2387,6 +3070,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
 					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 				}
+				if (fShadow != NULL) {
+					bzero(fShadow, (size_t) fPanelWidth * fPanelHeight * 4);
+				}
+				damage(0, 0, fPanelWidth - 1, fPanelHeight - 1);
 			}
 			continue;
 		}
@@ -2401,6 +3088,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    s ? (int) (s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int) (s->info.pixelFormat & 0xff) : '?',
 			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
 		}
+		if ((s == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0) && fScanMode != 0 && fSkipSaid < 24) {
+			/* HakiOS (patch 1515): a layer not drawn while the scan-out waits for its first frame: which, and why */
+			fSkipSaid++;
+			scanSay("MiniIOMobileFramebuffer: scan-out: swap #%u layer %u: surface %u %s (%u B/px, %u planes): not drawn\n",
+			    fSwapsShown, layer, sid, s == NULL ? "MISSING" : "not 32-bit", s ? s->info.bytesPerElement : 0,
+			    s ? s->info.planeCount : 0);
+		}
 		if (s == NULL) {
 			continue;
 		}
@@ -2410,6 +3104,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				fGraphics = true;
 				PE_initialize_console(NULL, kPEGraphicsMode);
 			}
+			/*
+			 * SCGPU: the frame in this surface went from the GPU straight to the app's window
+			 * (rcFBPost, bsd/dev/hakios.vgpu3d_xnu.c); its memory here is stale, and copying it
+			 * to the panel would only cost the milliseconds the next swap waits for.
+			 */
+			if (hakios_vgpu3d_host_owns(sid)) {
+				continue;
+			}
+			if (layer == 0 && panelFrame) {
+				fGpuPanelFrames++;
+				fGpuPanelSecond++;
+				continue;               /* (gpu_panel: the GPU drew this frame into the panel already) */
+			}
+			if (noBuffer) {
+				continue;
+			}
 			drawLayer(s, src, dst);
 			if (layer == 0) {
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
@@ -2417,6 +3127,24 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	drawn = mach_absolute_time();
+	if (fShadow != NULL) {
+		/* exactly what changed; an empty rectangle when nothing did */
+		bool any = fDamageX0 <= fDamageX1;
+
+		if (fShadowStale) {
+			/* the first picture after the text console: all of it, as before */
+			scfbPublish(0, 0, fPanelWidth, fPanelHeight, false);
+		} else {
+			scfbPublish(any ? fDamageX0 : 0, any ? fDamageY0 : 0, any ? fDamageX1 - fDamageX0 + 1 : 0,
+			    any ? fDamageY1 - fDamageY0 + 1 : 0, true);
+		}
+		fShadowStale = false;
+	} else {
+		scfbPublish(0, 0, fPanelWidth, fPanelHeight, false);
+	}
+	if (gVGPU) {
+		hakios_vgpu_flush(0, 0, fPanelWidth, fPanelHeight);
+	}
 	if (recorded != NULL) {
 		record(recorded);
 	}
@@ -2429,6 +3157,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		drawLayers(swap, surfaces);
 	}
 	fSwapsShown++;
+	panelState();
 	/* (SwapWait: on the panel now, or once the flip asked for is taken) */
 	if (flipAsked()) {
 		fFlipID = swapWord(swap, SWAP_ID);
@@ -2763,10 +3492,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		fOwner->swapWait(args->scalarInputCount > 0 ? (uint32_t) in[0] : 0);
 		return kIOReturnSuccess;
+	case kFBMethodRequestPowerChange: {     /* in: the power state, 1 on (backboardd at boot and at a wake), 0 off */
+		/*
+		 * b1v188: answered and nothing done until now, so a sleeping screen stayed lit at the brightness it had; the
+		 * panel driver blanks it (the S10's s6e3ha9: DCS 0x28 / 0x29). ENODEV (no panel driver) is still success.
+		 */
+		static uint32_t said;
+		int state = args->scalarInputCount > 0 ? (int) in[0] : 1;
+		int error = hakios_panel_power(state);
+
+		if (said++ < 40) {
+			char procname[32] = "?";
+
+			proc_selfname(procname, sizeof(procname));
+			IOLog("MiniIOMobileFramebuffer: power change to %d by %s[%d]: %s\n", state, procname, proc_selfpid(),
+			    error == 0 ? "the panel set" : error == ENODEV ? "no panel driver" : "the panel did NOT take it");
+		}
+		return kIOReturnSuccess;
+	}
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
 

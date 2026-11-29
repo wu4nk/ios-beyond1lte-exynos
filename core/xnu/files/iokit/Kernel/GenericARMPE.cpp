@@ -196,6 +196,47 @@ public:
 
 OSDefineMetaClassAndStructors(GenericARMPE, IODTPlatformExpert);
 
+/*
+ * HakiOS (patch 1520): the compass, for locationd. CLPlatformInfo::supportsCompass() looks for an IOService matching
+ * {IOPropertyMatch: {name: "compass"}} (on the iPhone the AOP's nub, /arm-io/aop/iop-aop-nub/compass: device_type
+ * "compass", device-usage-page 0xff00, device-usage 0x0a) and without one says "Compass service missing" and never
+ * starts a compass. The samples themselves are the 0xFF00/0x0A HID service backboardd makes from the sensor hub's
+ * magnetometer (userland/src/inject.c); this nub only says there is one. Only while the hub driver runs its sensors:
+ * shub=6 (the S9), or the Galaxy S10 (loader_platform=beyond1lte) unless s10_shub=0.
+ */
+static void
+HakiosCompassNubStart(IOService * parent)
+{
+	char platform[32] = "";
+	uint32_t steps = 0, on = 1;
+	IOService * nub;
+	uint32_t page = 0xff00, usage = 0x0a;
+
+	if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) && strcmp(platform, "beyond1lte") == 0) {
+		PE_parse_boot_argn("s10_shub", &on, sizeof(on));
+		steps = on ? 6 : 0;
+	}
+	PE_parse_boot_argn("shub", &steps, sizeof(steps));
+	if (steps < 6) {
+		return;
+	}
+	nub = new IOService;
+	if (nub == NULL || !nub->init()) {
+		OSSafeReleaseNULL(nub);
+		return;
+	}
+	nub->setName("compass");
+	nub->setProperty("name", "compass");
+	nub->setProperty("device_type", "compass");
+	nub->setProperty("device-usage-page", &page, sizeof(page));
+	nub->setProperty("device-usage", &usage, sizeof(usage));
+	if (nub->attach(parent)) {
+		nub->registerService();
+		IOLog("GenericARMPE: a \"compass\" nub for locationd (the sensor hub's magnetometer)\n");
+	}
+	nub->release();
+}
+
 IOService *
 GenericARMPE::probe(IOService * provider, SInt32 * score)
 {
@@ -265,7 +306,18 @@ GenericARMPE::start(IOService * provider)
 		 */
 		uint32_t later = 28;
 		static thread_call_t later_call;
+		char platform[32] = "";
 
+		/*
+		 * HakiOS (patch 1519): the Galaxy S10 (loader_platform=beyond1lte): at once. Its slower cores are the A55s, and
+		 * the GPU's jobs run on one of them (hakios.mali.c mali_worker(), bound to logical cpu 1): with them 28 s late
+		 * the first frame came at 33 s, then nothing was drawn until 52.5 s -- the jobs queued for a processor that was
+		 * not running yet ("the GPU is not done with surface 3 after 500 ms"), the screen black, the lock screen back
+		 * as after a respring.
+		 */
+		if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) && strcmp(platform, "beyond1lte") == 0) {
+			later = 0;
+		}
 		PE_parse_boot_argn("small_cores_after", &later, sizeof(later));
 		cpus[master_cpu]->run();
 		for (unsigned int number = 0; number < MAX_CPUS; number++) {
@@ -297,6 +349,7 @@ GenericARMPE::start(IOService * provider)
 
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
+	HakiosCompassNubStart(this);
 
 	/* Stand-ins for the closed graphics drivers that the Darwin window server talks to. */
 	MiniIOSurfaceStart(this);

@@ -23,6 +23,15 @@
 #define PAYLOAD_BASE        0xF0000000ULL
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 static uint64_t payload_base = PAYLOAD_BASE;   /* where the payload is read from: PAYLOAD_BASE, or its home once moved */
+/*
+ * Where else a payload may land. The Exynos 9820 (Galaxy S10, beyond1lte, under the exynos-woa UEFI) has the CP's
+ * modem_if at 0xF0000000 and its UEFI does not map it at all: a read there is a translation fault before the banner. Its
+ * boot shim puts the payload at 0xA8000000 instead (bank0, 0xA8000000..0xABFFFFFF: nothing reserved in the live DTB, and below
+ * the PrePi UEFI region at the top of bank0 (0xB2B00000..0xBAB00000),
+ * and reserved in that UEFI's memory map as EfiReservedMemoryType so nothing in DXE writes over it). Each landing place
+ * is read only when it translates (addr_mapped), so a platform that does not map one of them cannot fault on it.
+ */
+static const uint64_t payload_landings[] = { PAYLOAD_BASE, 0xA8000000ULL };
 
 struct payload_header { uint32_t magic; uint32_t size; };
 struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
@@ -480,6 +489,48 @@ echo_kernel_log(const char *klog, uint64_t klog_len)
 	print("\n== END OF LOG ==\n");
 }
 
+/*
+ * A phone with neither a log partition nor a reader of the RAM log at hand (the Galaxy S10 under the exynos-woa UEFI:
+ * no logdump; TWRP's pstore may or may not show log_pstore): the staged log as a file next to the loader, on the volume
+ * it was started from -- \EFI\hakios\loader.log on the ESP, which TWRP mounts (CACHE) and Windows sees. Rewritten
+ * whole at every write, only while UEFI owns the storage controller (the same rule as the logdump write).
+ */
+static int file_log_failed;
+
+static void
+write_file_log(void)
+{
+	static const efi_guid image_guid = EFI_LOADED_IMAGE_GUID, fs_guid = EFI_SIMPLE_FILE_SYSTEM_GUID;
+	static const char16 path[] = u"\\EFI\\hakios\\loader.log";
+	efi_loaded_image *image = NULL;
+	efi_simple_fs *fs = NULL;
+	efi_file *root = NULL, *file = NULL;
+	uint64_t n = staged_len;
+
+	if (file_log_failed || !hc_list_is_uefis() ||
+	    EFI_ERROR(BS->handle_protocol(IMAGE, &image_guid, (void **)&image)) || image == NULL || image->device == NULL ||
+	    EFI_ERROR(BS->handle_protocol(image->device, &fs_guid, (void **)&fs)) || fs == NULL ||
+	    EFI_ERROR(fs->open_volume(fs, &root)) || root == NULL) {
+		file_log_failed = 1;    /* (not started from a volume: the BOOT image's payload; tried once) */
+		return;
+	}
+	/* the file started over: Delete closes it, then a fresh one */
+	if (!EFI_ERROR(root->open(root, &file, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && file != NULL) {
+		file->remove(file);
+	}
+	file = NULL;
+	if (EFI_ERROR(root->open(root, &file, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0)) ||
+	    file == NULL) {
+		file_log_failed = 1;
+		root->close(root);
+		return;
+	}
+	file->write(file, &n, staged_data);
+	file->flush(file);
+	file->close(file);
+	root->close(root);
+}
+
 static void
 write_logs_echo(const char *klog, uint64_t klog_len, int echo)
 {
@@ -489,6 +540,7 @@ write_logs_echo(const char *klog, uint64_t klog_len, int echo)
 	write_ram_log();
 	write_ram_dump(klog, klog_len);
 	if (bio == NULL) {
+		write_file_log();
 		/* No log partition (QEMU, the S9): echo the returned kernel log on the console instead. */
 		if (klog != NULL && echo) {
 			echo_kernel_log(klog, klog_len);
@@ -721,6 +773,7 @@ struct platform {
 	uint64_t timer_hz;               /* the timer's frequency where CNTFRQ_EL0 reads 0 (the firmware never set it), 0: none */
 	uint64_t recovery_pmu;           /* Samsung: the PMU whose INFORM registers send a restart into recovery (recovery_after_reset) */
 	uint32_t pmu_swreset;            /* ... and its SWRESET register's offset: the restart itself (platform_restart), 0: none */
+	uint32_t pmu_swreset_value;      /* ... the value written there, 0: 1 (the 9810's); the 9820 takes 2 at +0x3A00 */
 	uint64_t gic_redist_size;        /* the redistributors' region, where it is not 1 MB (GICv4 frames are 256 KB a core) */
 	const char *compatible;          /* told apart by this in the device tree's root "compatible" instead (platform_from_fdt) */
 	uint64_t exynos_wdt;             /* Samsung Exynos: the cluster watchdog armed for the run (exynos_wdt_start), 0: none */
@@ -899,6 +952,58 @@ static const struct platform platform_crownlte = {
 	.sibling_of = &platform_starlte,
 };
 
+/*
+ * Samsung Galaxy S10 (SM-G973F, beyond1lte), Exynos 9820, under the exynos-woa UEFI (github.com/wu4nk/exynos-woa,
+ * branch beyond1lte-port, Platform/Beyond1LtePkg) that boots Windows on the same phone. Every value is a read from the
+ * S10's own live device tree and Samsung's binaries, as recorded in that repository
+ * (firmware/Silicon/Exynos9820Pkg/Include/Platform/Exynos9820.h and Exynos9820Board.h, notes/beyond1-port.md):
+ *   - GIC-400 at the 9810's addresses (GICD 0x10101000, GICC 0x10102000);
+ *   - eight cores, but MPIDR 0x000-0x005 are cluster 0 (four A55s at 0-3, the two A75s at 4-5) and the two M4s are
+ *     0x100/0x101 (Madt.aslc). The M4s do not start on this firmware (notes/m4-cores.md): six cores, all ARMv8.2;
+ *   - CNTFRQ_EL0 is set by S-Boot on this SoC (26 MHz read by the boot shim, T05); timer_hz only covers a 0 read;
+ *   - the panel buffer at 0xCA000000 (s3cfb.bootloaderfb), 1440 x 3040 x 4: unique among the platforms, so the GOP's
+ *     base tells this phone apart;
+ *   - the PMU moved to 0x15860000; INFORM2/3 at +0x808/+0x80C as on the 9810, but SWRESET is +0x3A00 = 2;
+ *   - the watchdog is the 9820's samsung,exynos9-v1-wdt with a different PMU setup (NONCPU_INT_EN): the 9810 sequence in
+ *     exynos_wdt_start is not right for it, so it is not armed (exynos_wdt 0) until written for this SoC;
+ *   - no RAM log yet: the 9810's pstore address is ordinary RAM here;
+ *   - nothing is written to UFS (data_part NULL, ufs_hc 0): the phone keeps Android on slot A and Windows on slot B.
+ * The payload lands at 0xA8000000 (payload_landings), already outside every keep-out: nothing to move.
+ */
+static const struct platform platform_beyond1lte = {
+	.name = "beyond1lte", .io_base = 0x10000000, .io_size = 0x10000000,
+	.gic_dist = 0x10101000, .gic_cpu = 0x10102000, .uart = 0,
+	.cores = 6, .core_mpidr = (const uint32_t[]){ 0x000, 0x001, 0x002, 0x003, 0x004, 0x005 },
+	.small_cores = 0x0f, .timer_hz = 26000000, .fb_base = 0xCA000000,
+	.recovery_pmu = 0x15860000, .pmu_swreset = 0x3A00, .pmu_swreset_value = 2,
+	.affinity_unreliable = 1,
+	/*
+	 * Samsung's pstore on this board: reserved-memory/debug_snapshot/log_pstore = 0xEB308000 + 32 KiB in the S10's own
+	 * device tree (exynos-woa Platform/Beyond1LtePkg/FdtBlob/beyond1lte.dtb), split as on the S9: the first half
+	 * ramoops' dmesg record (the kernel's log from its start), the second the pmsg zone (the loader's log and the end
+	 * of the kernel's). The exynos-woa UEFI publishes bank2 as RAM, so it is a keep-out as well. The same log also goes
+	 * to \EFI\hakios\loader.log on the ESP (write_file_log).
+	 */
+	.ram_log = 0xEB30C000, .ram_log_size = 0x4000, .ram_dump = 0xEB308000, .ram_dump_size = 0x4000,
+	.keep_out = {
+		{ 0xEB308000, 0x00008000, "log_pstore" },
+		{ 0x80000000, 0x00001000, "sec_debug_magic" },
+		{ 0x80100000, 0x00100000, "kaslr" },
+		{ 0x87000000, 0x00200000, "el2_code (uH)" },
+		{ 0x8FE00000, 0x00200000, "exynos-woa PRAM + boot log" },
+		{ 0x96000000, 0x02200000, "secure_camera" },
+		{ 0x98200000, 0x00E00000, "camera_ctg" },
+		{ 0x99000000, 0x0E400000, "camera" },
+		{ 0xA7400000, 0x00040000, "exynos-woa UFS DMA pool" },
+		{ 0xC0000000, 0x00080000, "seclog" },
+		{ 0xCA000000, 0x01200000, "boot framebuffer (1440 x 3040)" },
+		{ 0xD0000000, 0x09801000, "CP: modem_spare, modem_if2, cp2cp, s5100_msi" },
+		{ 0xF0000000, 0x10000000, "CP: modem_if, cp_ram, debug_snapshot .. 4 GiB" },
+		{ 0x880000000ULL, 0x0AD00000, "sec_rdx_bootdev" },
+		{ 0x9FD800000ULL, 0x02800000, "el2_earlymem" },
+	},
+};
+
 static const struct platform platform_frankel = {
 	/*
 	 * Google Pixel 10 (frankel), Tensor G5 ("laguna", lga), bare metal. There is no UEFI for this phone: Google's boot
@@ -959,6 +1064,7 @@ static const struct platform platform_qemu_lga = {
 static const struct platform *const platforms[] = {
 	&platform_redwood,
 	&platform_starlte,
+	&platform_beyond1lte,
 	&platform_frankel,
 	&platform_qemu_lga,
 };
@@ -1494,7 +1600,7 @@ platform_restart(void)
 			flush_log();
 		}
 		recovery_after_reset();         /* (again: nothing may come between these and the reset) */
-		pmu[PLAT->pmu_swreset / 4] = 1;
+		pmu[PLAT->pmu_swreset / 4] = PLAT->pmu_swreset_value != 0 ? PLAT->pmu_swreset_value : 1;
 		__asm__ volatile ("dsb sy\nisb" ::: "memory");
 		for (t0 = READ_SYSREG(CNTVCT_EL0); READ_SYSREG(CNTVCT_EL0) - t0 < hz;) {
 		}
@@ -1722,10 +1828,22 @@ volatile uint64_t other_cpu_stage __attribute__((aligned(64)));  /* 1: that core
 volatile uint64_t other_cpu_done __attribute__((aligned(64)));   /* 1: the kernel is back (other_cpu_return_stub) */
 uint64_t psci_by_hvc __attribute__((aligned(64)));
 void other_cpu_entry(void);
+void other_cpu_entry_parked(void);
 void other_cpu_return_stub(void);
 
 __asm__ (
         ".text\n"
+        ".balign 64\n"
+        /*
+         * A core the firmware has parked (ACPI Multiprocessor Parking Protocol: the exynos-woa UEFI parks the S10's
+         * cores 1-5 for Windows before its boot menu) is released through its mailbox, not PSCI: it arrives here with
+         * x0 = its mailbox, MMU and caches off, at EL1. The context other_cpu_entry wants is found from this PC.
+         */
+        ".globl other_cpu_entry_parked\n"
+        "other_cpu_entry_parked:\n"
+        "  adrp x0, other_cpu_start\n"
+        "  add  x0, x0, :lo12:other_cpu_start\n"
+        "  b other_cpu_entry\n"
         ".balign 64\n"
         ".globl other_cpu_entry\n"
         "other_cpu_entry:\n"                    /* x0 = &other_cpu_start; MMU and caches are off */
@@ -1830,6 +1948,7 @@ timer_hz(void)
 	return PLAT != NULL && PLAT->timer_hz != 0 ? PLAT->timer_hz : 26000000;
 }
 static void clean_dcache(uint64_t start, uint64_t end);
+static int addr_mapped(uint64_t addr);
 static void flush_dcache(uint64_t start, uint64_t end);
 
 /* What the kernel shows a watching loader (struct loader_live in XNU's loader_return.c). */
@@ -3299,6 +3418,86 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 }
 
 /*
+ * The mailbox of a core the firmware has parked (ACPI Multiprocessor Parking Protocol), from the MADT it published:
+ * the GICC entry whose MPIDR is this one, with a parking protocol version and a ParkedAddress. Only a mailbox that
+ * translates, whose core has left its alive mark (the exynos-woa stub's 0x5A5ABEEF at +0xFE0) and that nobody has
+ * released yet (JumpAddress 0) is returned; 0 otherwise, and the caller uses PSCI as before.
+ */
+#define PARK_MB_MARK   0xFE0
+#define PARK_MB_MPIDR  0xFF0
+
+static uint64_t
+rd_le(const uint8_t *p, int n)
+{
+	uint64_t v = 0;
+
+	for (int i = n - 1; i >= 0; i--) {
+		v = v << 8 | p[i];
+	}
+	return v;
+}
+
+static uint64_t
+parked_mailbox(uint64_t mpidr)
+{
+	static const efi_guid acpi20 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
+
+	for (uint64_t i = 0; ST->tables != NULL && i < ST->nr_tables && i < 64; i++) {
+		const uint8_t *rsdp = ST->tables[i].table, *xsdt;
+		uint64_t xlen;
+
+		if (!guid_eq(&ST->tables[i].guid, &acpi20) || rsdp == NULL || !addr_mapped((uint64_t)(uintptr_t)rsdp) ||
+		    rd_le(rsdp, 8) != 0x2052545020445352ULL /* "RSD PTR " */ || rsdp[15] < 2) {
+			continue;
+		}
+		xsdt = (const uint8_t *)(uintptr_t)rd_le(rsdp + 24, 8);
+		if (xsdt == NULL || !addr_mapped((uint64_t)(uintptr_t)xsdt) || rd_le(xsdt, 4) != 0x54445358 /* "XSDT" */) {
+			continue;
+		}
+		xlen = rd_le(xsdt + 4, 4);
+		for (uint64_t e = 36; e + 8 <= xlen && e < 36 + 8 * 64; e += 8) {
+			const uint8_t *madt = (const uint8_t *)(uintptr_t)rd_le(xsdt + e, 8);
+			uint64_t mlen;
+
+			if (madt == NULL || !addr_mapped((uint64_t)(uintptr_t)madt) || rd_le(madt, 4) != 0x43495041 /* "APIC" */) {
+				continue;
+			}
+			mlen = rd_le(madt + 4, 4);
+			for (uint64_t o = 44; o + 2 <= mlen && mlen < 0x10000;) {
+				const uint8_t *s = madt + o;
+				uint64_t mb;
+
+				if (s[1] < 2) {
+					break;
+				}
+				/* GICC (type 0x0B): +12 flags, +16 parking protocol version, +24 ParkedAddress, +68 MPIDR */
+				if (s[0] == 0x0B && s[1] >= 76 && (rd_le(s + 68, 8) & 0xFF00FFFFFFULL) == mpidr &&
+				    (rd_le(s + 12, 4) & 1) != 0 && rd_le(s + 16, 4) != 0 && (mb = rd_le(s + 24, 8)) != 0) {
+					if (!addr_mapped(mb) || !addr_mapped(mb + PARK_MB_MARK)) {
+						print("core %x: parked at %x, which is not mapped here\n", mpidr, mb);
+						return 0;
+					}
+					/* that core writes with its MMU off, straight to memory: drop any older copy cached here */
+					__asm__ volatile ("dc civac, %0\n dc civac, %1\n dc civac, %2\n dsb sy" ::
+					    "r"(mb), "r"(mb + PARK_MB_MARK), "r"(mb + PARK_MB_MPIDR) : "memory");
+					if (*(volatile uint32_t *)(uintptr_t)(mb + PARK_MB_MARK) != 0x5A5ABEEFu) {
+						print("core %x: parked at %x without its alive mark\n", mpidr, mb);
+						return 0;
+					}
+					if (*(volatile uint64_t *)(uintptr_t)(mb + 8) != 0) {
+						print("core %x: mailbox %x already released\n", mpidr, mb);
+						return 0;
+					}
+					return mb;
+				}
+				o += s[1];
+			}
+		}
+	}
+	return 0;
+}
+
+/*
  * Run the kernel on the core with that MPIDR and wait until it is back. Returns 0 when it has
  * been and gone (the caller goes on as after loader_return_stub), a negative number if the
  * firmware refused to start the core, OTHER_CPU_NOT_STARTED, or OTHER_CPU_HUNG: then the kernel
@@ -3330,8 +3529,23 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_entry + 0x1000);
 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
 
-	/* the last argument arrives in that core's x0 */
-	status = psci_call(PSCI_CPU_ON, mpidr, (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
+	clean_dcache((uint64_t)(uintptr_t)&other_cpu_entry_parked, (uint64_t)(uintptr_t)&other_cpu_entry_parked + 64);
+
+	uint64_t mailbox = parked_mailbox(mpidr);
+	if (mailbox != 0) {
+		volatile uint64_t *jump = (volatile uint64_t *)(uintptr_t)(mailbox + 8);
+
+		print("core %x is parked by the firmware (mailbox %x, it reports mpidr_el1 %x): released through the mailbox\n",
+		    mpidr, mailbox, *(volatile uint64_t *)(uintptr_t)(mailbox + PARK_MB_MPIDR));
+		*jump = (uint64_t)(uintptr_t)&other_cpu_entry_parked;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		/* that core polls with its MMU off: the write has to be in memory, not in this core's cache */
+		clean_dcache(mailbox, mailbox + 64);
+		status = 0;
+	} else {
+		/* the last argument arrives in that core's x0 */
+		status = psci_call(PSCI_CPU_ON, mpidr, (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
+	}
 
 	started = last_pet = last_battery = last_beat_at = READ_SYSREG(CNTVCT_EL0);
 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
@@ -4812,7 +5026,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 		}
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
-		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+		/*
+		 * Only the pages that translate: a stack at the very top of its region (the exynos-woa Beyond1Lte UEFI's
+		 * ends at 0xBAB00000, the PrePi region's end) has nothing mapped above it, and a DC CVAC there is a
+		 * translation fault (seen on the Galaxy S10: far=bab00000, esr=96000147).
+		 */
+		for (uint64_t pg = (sp_now - 0x2000) & ~0xfffULL; pg < sp_now + 0x2000; pg += 0x1000) {
+			if (addr_mapped(pg)) {
+				clean_dcache(pg, pg + 0x1000);
+			}
+		}
 		flush_dcache(phys_base, top);
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
@@ -5512,6 +5735,39 @@ ramfb_phone_screen(void)
  * Only the kernel and a root image that fits in the payload come this way; the big Darwin system image does not
  * (docs/uefi-boot.md says what does).
  */
+/*
+ * Whether `addr` translates in the page tables UEFI left (AT S1E1R or S1E2R, by the level the loader runs at): a read of
+ * an address UEFI does not map is a fault with nothing yet to catch it.
+ */
+static int
+addr_mapped(uint64_t addr)
+{
+	uint64_t par;
+
+	if (((READ_SYSREG(CurrentEL) >> 2) & 3) == 2) {
+		__asm__ volatile ("at s1e2r, %0\n isb" :: "r"(addr) : "memory");
+	} else {
+		__asm__ volatile ("at s1e1r, %0\n isb" :: "r"(addr) : "memory");
+	}
+	__asm__ volatile ("mrs %0, par_el1" : "=r"(par));
+	return (par & 1) == 0;
+}
+
+/* The landing place holding a payload, made payload_base; 0 if none has one */
+static uint64_t
+find_landed_payload(void)
+{
+	for (unsigned i = 0; i < sizeof(payload_landings) / sizeof(payload_landings[0]); i++) {
+		uint64_t at = payload_landings[i];
+
+		if (addr_mapped(at) && ((const struct payload_header *)(uintptr_t)at)->magic == PAYLOAD_MAGIC) {
+			payload_base = at;
+			return at;
+		}
+	}
+	return 0;
+}
+
 static uint64_t volume_payload_bytes;           /* 0: nothing was read; else the payload's size */
 static const char *volume_payload_note;         /* why not, if it was looked for */
 
@@ -5526,7 +5782,7 @@ load_payload_from_volume(void)
 	efi_file *root = NULL, *file = NULL;
 	uint8_t info[512] __attribute__((aligned(8)));
 	uint64_t info_size = sizeof(info), size, done = 0, pages;
-	uint64_t address = PAYLOAD_BASE;
+	uint64_t address = 0;
 
 	if (EFI_ERROR(BS->handle_protocol(IMAGE, &image_guid, (void **)&image)) || image == NULL || image->device == NULL ||
 	    EFI_ERROR(BS->handle_protocol(image->device, &fs_guid, (void **)&fs)) || fs == NULL) {
@@ -5557,28 +5813,35 @@ load_payload_from_volume(void)
 	 * memory the firmware has not given to us must not be written.
 	 */
 	pages = PAYLOAD_MAX_SIZE / 0x1000;
-	if (EFI_ERROR(BS->allocate_pages(2 /* AllocateAddress */, 2 /* EfiLoaderData */, pages, &address))) {
-		volume_payload_note = "the payload region is not free (the firmware keeps it reserved)";
-		goto close;
+	for (unsigned i = 0;; i++) {
+		if (i == sizeof(payload_landings) / sizeof(payload_landings[0])) {
+			volume_payload_note = "no payload region is free (the firmware keeps them reserved)";
+			goto close;
+		}
+		address = payload_landings[i];
+		if (!EFI_ERROR(BS->allocate_pages(2 /* AllocateAddress */, 2 /* EfiLoaderData */, pages, &address))) {
+			break;
+		}
 	}
 	while (done < size) {
 		uint64_t chunk = size - done < 0x100000ULL ? size - done : 0x100000ULL;       /* 1 MiB at a time */
 
-		if (EFI_ERROR(file->read(file, &chunk, (void *)(uintptr_t)(PAYLOAD_BASE + done))) || chunk == 0) {
+		if (EFI_ERROR(file->read(file, &chunk, (void *)(uintptr_t)(address + done))) || chunk == 0) {
 			volume_payload_note = "\\EFI\\hakios\\payload.bin could not be read to its end";
 			/* what was read stays in memory after the pages are given back: without this, the first MiB's XNUP
 			 * header would still be there and a half-read payload would be taken for a whole one */
-			((volatile struct payload_header *)PAYLOAD_BASE)->magic = 0;
-			BS->free_pages(PAYLOAD_BASE, pages);
+			((volatile struct payload_header *)address)->magic = 0;
+			BS->free_pages(address, pages);
 			goto close;
 		}
 		done += chunk;
 	}
-	if (((const struct payload_header *)PAYLOAD_BASE)->magic != PAYLOAD_MAGIC) {
+	if (((const struct payload_header *)address)->magic != PAYLOAD_MAGIC) {
 		volume_payload_note = "\\EFI\\hakios\\payload.bin is not a payload (no XNUP at its start)";
-		BS->free_pages(PAYLOAD_BASE, pages);
+		BS->free_pages(address, pages);
 		goto close;
 	}
+	payload_base = address;
 	volume_payload_bytes = size;
 close:
 	file->close(file);
@@ -5753,7 +6016,7 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
 	/* no payload in memory (nobody put one there): the volume this loader came from may have one, as a UEFI boot loader's does */
-	if (((const struct payload_header *)PAYLOAD_BASE)->magic != PAYLOAD_MAGIC) {
+	if (find_landed_payload() == 0) {
 		load_payload_from_volume();
 	}
 	print("== XNULOADER v3 ==\n");

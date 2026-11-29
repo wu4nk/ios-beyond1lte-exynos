@@ -1,0 +1,42 @@
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -49,7 +49,8 @@
+ extern "C" bool hakios_vgpu3d_host_owns(uint32_t sid);
+ 
+ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+-extern "C" int hakios_panel_brightness(int level);       /* drivers/gpu/hakios.backlight.cpp: 0 if a panel driver took it, else ENODEV */
++extern "C" int hakios_panel_brightness(int level);
++extern "C" int hakios_panel_power(int on);              /* drivers/gpu/hakios.backlight.cpp: the display on/off (b1v188) */       /* drivers/gpu/hakios.backlight.cpp: 0 if a panel driver took it, else ENODEV */
+ extern "C" void hakios_backlight_publish(IOService * display);  /* the same: AppleARMBacklight, with boot-arg backlight= */
+ 
+ /*
+@@ -3491,10 +3492,27 @@
+ 		}
+ 		fOwner->swapWait(args->scalarInputCount > 0 ? (uint32_t) in[0] : 0);
+ 		return kIOReturnSuccess;
++	case kFBMethodRequestPowerChange: {     /* in: the power state, 1 on (backboardd at boot and at a wake), 0 off */
++		/*
++		 * b1v188: answered and nothing done until now, so a sleeping screen stayed lit at the brightness it had; the
++		 * panel driver blanks it (the S10's s6e3ha9: DCS 0x28 / 0x29). ENODEV (no panel driver) is still success.
++		 */
++		static uint32_t said;
++		int state = args->scalarInputCount > 0 ? (int) in[0] : 1;
++		int error = hakios_panel_power(state);
++
++		if (said++ < 40) {
++			char procname[32] = "?";
++
++			proc_selfname(procname, sizeof(procname));
++			IOLog("MiniIOMobileFramebuffer: power change to %d by %s[%d]: %s\n", state, procname, proc_selfpid(),
++			    error == 0 ? "the panel set" : error == ENODEV ? "no panel driver" : "the panel did NOT take it");
++		}
++		return kIOReturnSuccess;
++	}
+ 	case kFBMethodSwapSignal:
+ 	case kFBMethodSwapCancel:
+ 	case kFBMethodSwapCancelAll:
+-	case kFBMethodRequestPowerChange:
+ 	case kFBMethodChangeFrameInfo:
+ 		return kIOReturnSuccess;
+ 

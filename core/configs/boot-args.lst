@@ -260,6 +260,7 @@ mali_gov	k
 mali_gov_frame	k
 mali_mhz	k
 mali_nap_us	k
+mali_spin_us	k
 mali_pll	k
 mali_trace	k
 mali_uv	k

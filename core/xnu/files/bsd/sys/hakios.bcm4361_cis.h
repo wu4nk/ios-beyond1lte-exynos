@@ -60,6 +60,9 @@ static const struct {
 	{ 0x32, 0x22, "_murata_r032_b0" }, { 0x33, 0x22, "_murata_r033_b0" }, { 0x34, 0x22, "_murata_r034_b0" },
 	{ 0x50, 0x22, "_murata_r020_b2" }, { 0x51, 0x22, "_murata_r021_b2" }, { 0x52, 0x22, "_murata_r022_b2" },
 	{ 0x61, 0x22, "_murata_r031_b2" },
+	/* the BCM4375 (B1, revision 5) of the Galaxy S10 family: Samsung's dhd_custom_cis.c, as exynos-woa's
+	 * notes/m12-wifi-m2.md read it (its CIS at 0x18011120, not 0x18011110: lx_brcmf_identify()) */
+	{ 0x43, 0x22, "_1rh_es43_b1" }, { 0x51, 0x33, "_CS01_semco_b1" }, { 0x53, 0x33, "_CS01_semco_b1" },
 };
 
 /*
@@ -129,6 +132,8 @@ bcm4361_module_files(struct bcm4361_module *m, const char *rev_tag)
 	}
 	if (strcmp(rev_tag, "b2") == 0) {
 		snprintf(m->nvram, sizeof(m->nvram), "%s", m->vid[1] == 0x33 ? "nvram.txt_r02b_b2" : "nvram.txt_murata_r041_b2");
+	} else if (strcmp(rev_tag, "b1") == 0) {       /* (the BCM4375's) */
+		snprintf(m->nvram, sizeof(m->nvram), "%s", m->vid[1] == 0x33 ? "nvram.txt_CS01_semco_b1" : "nvram.txt_1rh_es43_b1");
 	}
 }
 
